@@ -1,0 +1,12 @@
+#!/bin/sh
+# Offline-only backup/verify/restore utility for the full SPARKOS_HOME tree.
+set -eu
+APP=/opt/sparkos
+PYTHON="$APP/venv/bin/python"
+if [ ! -x "$PYTHON" ]; then
+  echo "SparkOS backup: Python-окружение не установлено ($PYTHON)." >&2
+  exit 2
+fi
+cd "$APP"
+export PYTHONPATH="$APP${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PYTHON" -m sparkos.data_backup "$@"

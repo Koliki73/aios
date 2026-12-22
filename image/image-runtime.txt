@@ -1,0 +1,16 @@
+# SparkOS local image-generation runtime for the Debian target image.
+#
+# These are installed into /opt/sparkos/venv during image build. Model files,
+# safetensor weights and the SD-Turbo directory are intentionally NOT included;
+# they are installed separately after the OS is running.
+#
+# CPU PyTorch is deliberate: it works on every supported target. llama.cpp
+# keeps its separate Vulkan path for text inference. A future hardware-specific
+# image can replace torch with a compatible accelerator wheel.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.5.1+cpu
+diffusers==0.30.3
+transformers==4.46.3
+accelerate==1.0.1
+safetensors==0.4.5
+Pillow==11.0.0

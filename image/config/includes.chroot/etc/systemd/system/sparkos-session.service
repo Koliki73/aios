@@ -1,0 +1,59 @@
+[Unit]
+# Сессия SparkOS: единственный вход в систему.
+#
+# ПОЧЕМУ ОТДЕЛЬНЫЙ ЮНИТ, А НЕ .profile:
+#   Запуск через ~/.profile зависел от того, прочитает ли его login-шелл.
+#   В базовом образе live-build /etc/profile оказался обрезан (без блока
+#   "$HOME/.profile"), и сессия не стартовала вообще — при этом Xorg всё
+#   равно поднимался системной обёрткой, показывая окно «no .xsession file».
+#   Юнит systemd убирает эту зависимость: агетти только держит tty1,
+#   а интерфейс запускается как обычный сервис.
+Description=SparkOS Session (tty1)
+After=systemd-user-sessions.service sparkos-setup.service
+Wants=sparkos-setup.service
+# getty на tty1 не нужен: он занял бы терминал и мешал сессии
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+User=spark
+# Ждём завершения первой настройки: oobe создаёт каталоги и качает модель.
+#
+# ── ПОЧЕМУ НЕ ФИКСИРОВАННЫЕ 180 СЕКУНД ────────────────────────────────────
+# Было: ждём флаг .setup-done не дольше 180 секунд и стартуем в любом случае.
+# Но oobe качает модель (~1 ГБ) и может работать до 8 минут (TimeoutStartSec
+# у sparkos-setup). На первой загрузке УСТАНОВЛЕННОЙ системы (02.12.2026)
+# вышло так: сессия стартовала на 180-й секунде, ПОДНЯЛА Xorg на vt1, а oobe
+# в это время продолжал печатать свой прогресс в /dev/tty1 — прямо поверх
+# графики. Человек видел белое окно с курсором и ждал пять минут.
+# Со второй загрузки всё работало: флаг уже стоял, oobe не запускался.
+#
+# Теперь ждём не «время», а СОСТОЯНИЕ: пока служба первой настройки жива —
+# стоим. Как только она закончилась (или флаг появился) — стартуем. Верхний
+# предел 12 минут: чуть больше, чем 8min у sparkos-setup, чтобы дождаться
+# его штатного завершения, но не залипнуть навсегда.
+ExecStartPre=/bin/sh -c 'i=0; while [ ! -f /var/lib/sparkos/.setup-done ] && systemctl is-active --quiet sparkos-setup.service && [ $i -lt 720 ]; do sleep 1; i=$((i+1)); done; exit 0'
+ExecStart=/usr/local/bin/sparkos-session
+# Перезапуск при падении: интерфейс должен вернуться сам
+Restart=on-failure
+RestartSec=5
+# КРИТИЧНО: PAMName=login создаёт настоящую logind-сессию для spark.
+#
+# Без этого сервис работает «сам по себе», у него нет сессии в logind, и
+# ни один графический сервер не может стать DRM-мастером:
+#   Xorg:   не открывает /dev/dri/card0
+#   weston: "drm backend should be run using weston-launch binary, or your
+#            system should provide the logind D-Bus API"
+# Ровно это и было на экране диагностики. PAMName=login + TTYPath даёт
+# pam_systemd зарегистрировать сессию, и DRM-мастер выдаётся штатно.
+PAMName=login
+# Терминал и звук
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+Environment=TERM=linux
+Environment=HOME=/home/spark
+
+[Install]
+WantedBy=multi-user.target

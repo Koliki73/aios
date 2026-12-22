@@ -1,0 +1,220 @@
+#!/bin/bash
+# ══════════════════════════════════════════════════════════════════════════════
+#  SparkOS · первый запуск (one-time setup)
+#
+#  Запускается один раз при первой загрузке установленной системы.
+#  Готовит окружение Python и поднимает флаг готовности для kiosk-сессии.
+#  Всё, что видит человек, — прогресс на tty1.
+# ══════════════════════════════════════════════════════════════════════════════
+set -euo pipefail
+
+APP=/opt/sparkos
+VENV="$APP/venv"
+FLAG=/var/lib/sparkos/.setup-done
+TTY=/dev/tty1
+
+say() { echo "[SparkOS] $*" | tee -a /var/log/sparkos-setup.log >"$TTY" 2>/dev/null || echo "[SparkOS] $*"; }
+
+[ -f "$FLAG" ] && exit 0
+
+mkdir -p /var/lib/sparkos /var/log
+LOG=/var/log/sparkos-setup.log
+say "┌────────────────────────────────────────────┐
+│  SparkOS · первая загрузка                 │
+│  Настраиваю то, что нужно один раз          │
+└────────────────────────────────────────────┘"
+
+# 1. Код системы уже лежит в /opt/sparkos (кладётся на этапе сборки образа).
+[ -f "$APP/sparkos_launch.py" ] || {
+  say "Ошибка: нет кода системы в $APP"
+  exit 1
+}
+
+# 2. Окружение Python
+#    ВАЖНО: ни одна сетевая операция здесь не должна убивать загрузку.
+#    Раньше `set -e` + pip без сети = скрипт падал, флаг .setup-done не
+#    создавался, сессия вечно ждала — и человек видел просто чёрный экран.
+#    Теперь: сначала колёса из образа (сеть не нужна), потом сеть, а если
+#    не вышло — честно пишем это и всё равно продолжаем.
+PY_OK=0
+if [ ! -x "$VENV/bin/python" ]; then
+  say "· создаю Python-окружение"
+  python3 -m venv "$VENV" || say "! не удалось создать окружение"
+fi
+
+# ── ПРОВЕРКА ЗАВИСИМОСТЕЙ: ВСЕ, А НЕ «ДВЕ ГЛАВНЫЕ» ─────────────────────────
+# Раньше здесь стояло `import fastapi, uvicorn`, и этого было ДОСТАТОЧНО, чтобы
+# объявить «зависимости уже в образе». Но серверу нужен ещё и websockets:
+# без него uvicorn принимает обычные запросы, а на попытку открыть чат
+# отвечает 404 и пишет в лог «No supported WebSocket library detected».
+#
+# Что видел человек: интерфейс открывается, модели качаются (это обычные
+# HTTP-запросы), а на любой вопрос — ТИШИНА. Ни ошибки, ни намёка.
+# Ровно это и случилось 05.12.2026 на ноутбуке владельца.
+#
+# Поэтому проверяем ВСЕ нужные модули поимённо. Отсутствие любого = PY_OK=0.
+deps_ok() {
+  "$VENV/bin/python" - <<'PEOF' 2>/dev/null
+import importlib, sys
+missing = []
+for m in ("fastapi", "uvicorn", "websockets", "multipart", "pypdf",
+          "torch", "diffusers", "transformers", "accelerate", "safetensors", "PIL"):
+    try:
+        importlib.import_module(m)
+    except Exception:
+        missing.append(m)
+if missing:
+    print("нет: " + ", ".join(missing))
+    sys.exit(1)
+PEOF
+}
+
+if [ -x "$VENV/bin/python" ] && deps_ok; then
+  PY_OK=1
+  say "· зависимости уже в образе (все)"
+else
+  # сначала локальные колёса. Основное место — /opt/sparkos/wheels (кладёт
+  # сборка образа), резервное — /sparkos-wheels на случай старых сборок.
+  WHEELDIR=""
+  for d in "$APP/wheels" /sparkos-wheels; do
+    if [ -d "$d" ] && ls "$d"/*.whl >/dev/null 2>&1; then WHEELDIR="$d"; break; fi
+  done
+  if [ -n "$WHEELDIR" ]; then
+    say "· ставлю зависимости из образа (без сети)"
+    # ── ПО ОДНОМУ ПАКЕТУ, А НЕ ОДНОЙ КОМАНДОЙ ─────────────────────────
+    # pip install a b c — атомарная операция: если ОДИН пакет не подошёл
+    # (нет колеса под эту версию Python, не совпала зависимость), не
+    # ставится НИ ОДИН, и мы остаёмся без сервера вообще. Ставим по
+    # одному: тогда «выпал» только проблемный, остальные работают.
+    for pkg in fastapi uvicorn websockets python-multipart requests pypdf \
+               torch diffusers transformers accelerate safetensors Pillow; do
+      "$VENV/bin/pip" install -q --no-index --find-links "$WHEELDIR" "$pkg" \
+        >>"$LOG" 2>&1 || say "  ! из образа не встал: $pkg"
+    done
+  fi
+  # если колёс не было или чего-то не хватило — пробуем сеть. Для torch
+  # используем тот же CPU-index и те же версии, что и при сборке образа;
+  # CUDA/модельные веса сюда не подтягиваются.
+  if ! deps_ok; then
+    say "· дотягиваю недостающее из сети"
+    "$VENV/bin/pip" install -q --upgrade pip >/dev/null 2>&1 || true
+    for pkg in fastapi uvicorn websockets python-multipart requests pypdf; do
+      "$VENV/bin/pip" install -q "$pkg" >>"$LOG" 2>&1 \
+        || say "  ! из сети не встал: $pkg"
+    done
+    if ! deps_ok && [ -s "$APP/image-runtime.txt" ]; then
+      timeout 1800 "$VENV/bin/pip" install -q -r "$APP/image-runtime.txt" \
+        >>"$LOG" 2>&1 || say "  ! image runtime не встал из сети"
+    fi
+  fi
+  deps_ok && PY_OK=1 || true
+fi
+
+if [ "$PY_OK" != "1" ]; then
+  say "! ВНИМАНИЕ: python-зависимости не установились (нет сети?)."
+  say "  Интерфейс не запустится, пока их нет. Подключите кабель/Wi-Fi,"
+  say "  затем перезагрузитесь — установка повторится автоматически."
+  say "  Проверить: sparkos-doctor (Ctrl+Alt+F2)"
+fi
+
+if ! "$VENV/bin/python" -c "import llama_cpp" 2>/dev/null; then
+  say "· ставлю ядро локальных моделей (один раз, ~50 МБ)"
+  # ── ОБЯЗАТЕЛЬНО С ТАЙМАУТОМ И БЕЗ СЕТИ ЗАРАНЕЕ ──────────────────────
+  # Без этого pip без интернета висит на TCP-таймаутах, а служба
+  # sparkos-setup ждёт её с TimeoutStartSec=0 (бесконечность). Итог:
+  # загрузка стоит на «ставлю ядро локальных моделей» Вечно, интерфейс
+  # не появляется. Именно так и было в QEMU 02.12.2026:
+  #     Job sparkos-setup.service/start running (57s / no limit)
+  # Проверяем связь ДО pip и ограничиваем время в любом случае.
+  if curl -fs --max-time 8 https://pypi.org/simple/ >/dev/null 2>&1; then
+    # ── СНАЧАЛА С ВИДЕОКАРТОЙ, ПОТОМ ОБЫЧНОЕ ─────────────────────────────
+    # Раньше здесь стоял только /whl/cpu — то есть на ПЕРВОЙ загрузке в
+    # систему всегда ставился процессорный движок, и видеокарта не работала
+    # ни при каких настройках. Теперь сначала пробуем Vulkan-сборку
+    # (NVIDIA/AMD/Intel), и только если она не встала — обычную.
+    VK_URL="https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.38-vulkan/llama_cpp_python-0.3.38-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+    VK_SHA="0529ca02aa28116b417d54214c2c722405b8d416b8bed14348abe82e203ed899"
+    VK_OK=0
+    # зависимости движка (numpy, jinja2, diskcache) — ставим заранее, иначе
+    # import llama_cpp упадёт и мы зря решим, что Vulkan «не работает»
+    timeout 300 "$VENV/bin/pip" install -q numpy jinja2 diskcache typing_extensions >/dev/null 2>&1 || true
+    if curl -sSL --max-time 300 -o /tmp/vk.whl "$VK_URL" 2>/dev/null && [ -s /tmp/vk.whl ]; then
+      GOT=$(sha256sum /tmp/vk.whl | cut -d" " -f1)
+      if [ "$GOT" = "$VK_SHA" ]; then
+        # --force-reinstall обязателен: версия внутри та же (0.3.38)
+        if timeout 300 "$VENV/bin/pip" install -q --no-deps --force-reinstall /tmp/vk.whl >/dev/null 2>&1 \
+             && "$VENV/bin/python" -c "import llama_cpp" >/dev/null 2>&1; then
+          VK_OK=1
+          say "  движок с видеокартой (Vulkan) установлен"
+        fi
+      else
+        say "! хэш колеса не совпал — ставлю обычный движок"
+      fi
+      rm -f /tmp/vk.whl
+    fi
+    if [ "$VK_OK" = 0 ]; then
+      timeout 300 "$VENV/bin/pip" install -q llama-cpp-python \
+          --only-binary=llama-cpp-python \
+          --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu 2>/dev/null \
+        || timeout 300 "$VENV/bin/pip" install -q llama-cpp-python \
+          --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu 2>/dev/null \
+        || say "! ядро не установилось — повторится при следующей загрузке"
+    fi
+  else
+    say "! НЕТ СЕТИ — ядро моделей пропускаю (повторится при следующей загрузке)"
+  fi
+fi
+
+# 3. Пользователь и домашняя папка
+#    uid фиксируем на 1000: сессия (sparkos-session) готовит /run/user/1000,
+#    и если uid окажется другим, chromium не стартует — снова чёрный экран.
+if ! id spark >/dev/null 2>&1; then
+  useradd -m -u 1000 -G video,audio,input,render -s /bin/bash spark 2>/dev/null \
+    || useradd -m -G video,audio,input,render -s /bin/bash spark
+fi
+# если uid всё же не 1000 — честно предупреждаем, а не молчим
+SPARK_UID=$(id -u spark 2>/dev/null || echo 0)
+[ "$SPARK_UID" = "1000" ] || say "! uid spark=$SPARK_UID (ожидался 1000) — см. sparkos-doctor"
+
+mkdir -p /home/spark/.sparkos/{models,chats,files}
+chown -R spark:spark /home/spark/.sparkos
+
+# 4. Модель. Она НЕ входит в образ (весит ~1 ГБ), поэтому качается здесь.
+#    Молча оставлять человека без модели нельзя: чат откроется, а на вопрос
+#    не ответит. Говорим об этом прямо и один раз — до запуска интерфейса.
+MODEL="/home/spark/.sparkos/models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf"
+if [ ! -f "$MODEL" ]; then
+  if ping -c1 -W2 deb.debian.org >/dev/null 2>&1; then
+    say "· скачиваю модель для чата (~1 ГБ, один раз)"
+    say "  это самая долгая часть первой загрузки"
+    # ── ПОКАЗЫВАЕМ ПРОЦЕСС, А НЕ МОЛЧИМ ────────────────────────────────
+    # Раньше вывод уходил в файл, и на экране несколько минут висела одна
+    # строка. Человек (02.12.2026) решил, что система повисла, и перезагрузил
+    # компьютер посреди скачивания.
+    # Теперь дочерний процесс пишет в журнал, а мы раз в 10 секунд
+    # перерисовываем строку с процентом. Экран живёт — видно, что идёт работа.
+    su - spark -c "/opt/sparkos/venv/bin/python /opt/sparkos/sparkos_launch.py --download-model" \
+      >/var/log/sparkos-model.log 2>&1 &
+    DL_PID=$!
+    last=""
+    while kill -0 "$DL_PID" 2>/dev/null; do
+      cur=$(tail -n 1 /var/log/sparkos-model.log 2>/dev/null | tr -d '\r' | tail -c 20)
+      if [ -n "$cur" ] && [ "$cur" != "$last" ]; then
+        say "  модель: $cur"
+        last="$cur"
+      fi
+      sleep 10
+    done
+    wait "$DL_PID" && say "· модель на месте" \
+      || say "! модель не скачалась — см. /var/log/sparkos-model.log"
+  else
+    say "! НЕТ ИНТЕРНЕТА — модель для чата не скачана."
+    say "  Интерфейс откроется, но чат не сможет отвечать, пока модель"
+    say "  не появится. Подключите кабель или Wi-Fi, затем перезагрузитесь:"
+    say "  скачивание повторится само."
+  fi
+fi
+
+touch "$FLAG"
+say "Готово. Запускаю интерфейс…"
+exit 0

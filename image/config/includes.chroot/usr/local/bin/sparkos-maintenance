@@ -1,0 +1,235 @@
+#!/bin/bash
+# ══════════════════════════════════════════════════════════════════════════════
+#  SparkOS · обслуживание системы («дом для ИИ»)
+#
+#  ЗАЧЕМ. SparkOS — не обычный дистрибутив: главная нагрузка здесь не окна и
+#  браузер, а модель, которой нужны память, место на диске и отсутствие
+#  внезапных «тормозов». Поэтому система должна сама:
+#    · при первом старте подстроиться под конкретное железо;
+#    · дальше — периодически проверять, что всё в порядке, и чинить мелочи;
+#    · не мусорить: старые журналы, кэши, недокачанные модели занимают место,
+#      которого на дешёвых ноутбуках мало.
+#
+#  ЧТО ДЕЛАЕТ (всё — идемпотентно, повторный запуск безопасен):
+#    1. Память: swappiness и zram — чтобы 4 ГБ ОЗУ хватало модели.
+#    2. Диск: чистит кэши пакетов, старые журналы, .part от недокачанных
+#       моделей; сообщает, сколько занято.
+#    3. Модель: если не скачана и есть сеть — просит службу дозагрузки.
+#    4. Железо: фиксирует профиль (ЦП, ОЗУ, диск, видео) — его использует
+#       подбор модели.
+#    5. Проверки: целостность файлов системы, права sudoers, наличие venv.
+#
+#  ЗАПУСКАЕТСЯ: sparkos-maintenance.service при каждой загрузке и
+#  sparkos-maintenance.timer раз в сутки. Всегда в фоне и с низким
+#  приоритетом — человек не должен замечать обслуживания.
+# ══════════════════════════════════════════════════════════════════════════════
+set -uo pipefail
+
+STATE_DIR=/var/lib/sparkos
+PROFILE="$STATE_DIR/hardware.json"
+LOG=/var/log/sparkos-maintenance.log
+MODEL_DIR=/home/spark/.sparkos/models
+FIRST_RUN_FLAG="$STATE_DIR/.maintenance-first-done"
+
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+
+say() {
+  echo "[$(date '+%F %T')] $*" >>"$LOG" 2>/dev/null
+  # при первом запуске — ещё и на экран, чтобы человек видел: система живая
+  if [ ! -f "$FIRST_RUN_FLAG" ]; then
+    echo "[SparkOS] $*" >/dev/tty1 2>/dev/null || true
+  fi
+}
+
+# ── 1. ПАМЯТЬ ───────────────────────────────────────────────────────────────
+# Модель на 1.5B держит в памяти ~1 ГБ, на 7B — 5–6 ГБ. На ноутбуке с 4 ГБ
+# ядро по умолчанию агрессивно сбрасывает страницы модели на диск — она потом
+# «заикается» на каждом ответе. swappiness=10 держит её в памяти.
+RAM_MB=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+say "память: ${RAM_MB} МБ"
+
+if [ -w /proc/sys/vm/swappiness ]; then
+  cur=$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 60)
+  if [ "$cur" != "10" ]; then
+    echo 10 >/proc/sys/vm/swappiness 2>/dev/null && say "swappiness: $cur → 10 (модель остаётся в памяти)"
+  fi
+fi
+# фиксируем и в sysctl, чтобы сработало при следующей загрузке
+if [ -d /etc/sysctl.d ] && ! grep -q "sparkos-model-ram" /etc/sysctl.d/90-sparkos.conf 2>/dev/null; then
+  printf '# SparkOS: локальная модель должна оставаться в памяти, а не в свопе\nvm.swappiness=10\n' \
+    >/etc/sysctl.d/90-sparkos.conf 2>/dev/null && say "правило swappiness записано в /etc/sysctl.d"
+fi
+
+# ── 2. МЕСТО НА ДИСКЕ ───────────────────────────────────────────────────────
+step_cleanup() {
+  local freed=0
+
+  # кэш скачанных пакетов: после установки там лежат все .deb образа
+  if [ -d /var/cache/apt/archives ] && [ -n "$(ls -A /var/cache/apt/archives/*.deb 2>/dev/null)" ]; then
+    before=$(du -sm /var/cache/apt/archives 2>/dev/null | cut -f1)
+    apt-get -qq clean >/dev/null 2>&1 || rm -f /var/cache/apt/archives/*.deb 2>/dev/null
+    after=$(du -sm /var/cache/apt/archives 2>/dev/null | cut -f1)
+    freed=$((freed + ${before:-0} - ${after:-0}))
+    say "кэш пакетов очищен: освобождено ~$(( ${before:-0} - ${after:-0} )) МБ"
+  fi
+
+  # .part от недокачанных моделей старше суток — они уже не нужны
+  if [ -d "$MODEL_DIR" ]; then
+    find "$MODEL_DIR" -name '*.part' -mtime +1 -print -delete 2>/dev/null | \
+      while read -r f; do say "удалён недокачанный файл: $(basename "$f")"; done
+  fi
+
+  # журналы: крупнее 200 МБ — обрезаем, старше 30 дней — удаляем
+  journalctl --vacuum-size=200M >/dev/null 2>&1 && say "журнал systemd сжат до 200 МБ"
+  find /var/log -name '*.log' -size +50M -exec truncate -s 10M {} \; 2>/dev/null || true
+  find /var/log -name '*.gz' -mtime +30 -delete 2>/dev/null || true
+  find /var/log -name '*.1' -mtime +30 -delete 2>/dev/null || true
+
+  # кэш шрифтов и thumbnails пользователя
+  rm -rf /home/spark/.cache/thumbnails/* 2>/dev/null || true
+  return 0
+}
+
+before_mb=$(df -m / 2>/dev/null | awk 'NR==2{print $4}')
+step_cleanup
+after_mb=$(df -m / 2>/dev/null | awk 'NR==2{print $4}')
+
+# Порог: если свободно меньше 3 ГБ — модель не влезет, предупреждаем честно.
+free_mb=${after_mb:-0}
+if [ "$free_mb" -lt 3072 ]; then
+  say "ВНИМАНИЕ: свободно всего ${free_mb} МБ — модель может не поместиться"
+  if [ ! -f "$FIRST_RUN_FLAG" ]; then
+    echo "[SparkOS] Мало места на диске (${free_mb} МБ). Освободите 3 ГБ для модели." \
+      >/dev/tty1 2>/dev/null || true
+  fi
+else
+  say "диск: свободно ${free_mb} МБ (было ${before_mb:-?})"
+fi
+
+# ── 3. МОДЕЛЬ ───────────────────────────────────────────────────────────────
+MODEL="/home/spark/.sparkos/models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf"
+if [ -f "$MODEL" ]; then
+  say "модель на месте: $(stat -c %s "$MODEL" 2>/dev/null | awk '{printf "%.0f МБ", $1/1048576}')"
+else
+  # сама модель качается отдельной службой; здесь только напоминаем и
+  # поднимаем её, если она почему-то не запустилась
+  if ! systemctl is-active --quiet sparkos-model.service 2>/dev/null \
+     && ! systemctl is-enabled --quiet sparkos-model.service 2>/dev/null; then
+    say "служба дозагрузки модели не активна — запускаю"
+    systemctl start sparkos-model.service >/dev/null 2>&1 || true
+  fi
+  say "модель ещё не скачана (качает sparkos-model.service при наличии сети)"
+fi
+
+# ── 4. ПРОФИЛЬ ЖЕЛЕЗА ───────────────────────────────────────────────────────
+# Его читает подбор модели и интерфейс. Пишем простым JSON без зависимостей.
+CPU=$(awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null | sed 's/"/\\"/g')
+CORES=$(nproc 2>/dev/null || echo 1)
+DISK_GB=$(df -BG / 2>/dev/null | awk 'NR==2{gsub("G","",$2); print $2}')
+SWAP_MB=$(awk '/^SwapTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+GPU=$(lspci 2>/dev/null | grep -iE "vga|3d|display" | head -1 | sed 's/.*: //' | sed 's/"/\\"/g')
+
+cat >"$PROFILE" <<EOF 2>/dev/null || true
+{
+  "ram_mb": ${RAM_MB:-0},
+  "swap_mb": ${SWAP_MB:-0},
+  "cpu": "${CPU:-unknown}",
+  "cores": ${CORES:-1},
+  "disk_gb": ${DISK_GB:-0},
+  "gpu": "${GPU:-unknown}",
+  "updated": "$(date '+%F %T')"
+}
+EOF
+[ -f "$PROFILE" ] && chmod 644 "$PROFILE" && say "профиль железа: ${RAM_MB} МБ ОЗУ, ${CORES} ядер, ${DISK_GB} ГБ диска"
+
+# ── 5. ПРОВЕРКИ ЦЕЛОСТНОСТИ ─────────────────────────────────────────────────
+problems=0
+
+# python-окружение: без него интерфейс не запустится
+if [ ! -x /opt/sparkos/venv/bin/python ]; then
+  say "ПРОБЛЕМА: нет python-окружения /opt/sparkos/venv"
+  problems=$((problems + 1))
+fi
+
+# права sudo: без них не работает установка, питание, обновление
+if [ -f /etc/sudoers.d/010-sparkos ]; then
+  [ "$(stat -c '%a %U:%G' /etc/sudoers.d/010-sparkos 2>/dev/null)" = "440 root:root" ] \
+    || { say "ПРОБЛЕМА: права /etc/sudoers.d/010-sparkos не 440 root:root"
+         chmod 0440 /etc/sudoers.d/010-sparkos 2>/dev/null
+         chown root:root /etc/sudoers.d/010-sparkos 2>/dev/null
+         say "права исправлены"; }
+else
+  say "ПРОБЛЕМА: нет /etc/sudoers.d/010-sparkos"
+  problems=$((problems + 1))
+fi
+
+# драйвер видеокарты: без него человек видит белый экран
+if ! ls /usr/lib/xorg/modules/drivers/*.so >/dev/null 2>&1; then
+  say "ПРОБЛЕМА: в системе нет ни одного драйвера Xorg"
+  problems=$((problems + 1))
+fi
+
+# файлы системы: если ключевые скрипты пропали — сообщаем
+for f in /opt/sparkos/sparkos_launch.py /usr/local/bin/sparkos-session \
+         /usr/local/bin/sparkos-oobe /home/spark/.profile; do
+  [ -e "$f" ] || { say "ПРОБЛЕМА: пропал файл $f"; problems=$((problems + 1)); }
+done
+
+# ── РАСКЛАДКА КЛАВИАТУРЫ ───────────────────────────────────────────────────
+# Человек 05.12.2026: «не могу переключиться на русскую раскладку».
+# В старых сборках setxkbmap не было вовсе. Ставим при первой возможности
+# (нужна сеть) — иначе русский текст набирать нечем, а без него система
+# бесполезна для того, для кого она делалась.
+if ! command -v setxkbmap >/dev/null 2>&1; then
+  say "нет setxkbmap (раскладка только английская) — пробую поставить"
+  # apt-get update ОБЯЗАТЕЛЕН: с 13.12.2026 в образе НЕТ списков пакетов
+  # (--apt-indices false, экономия 144 МБ). Без update apt не знает, откуда
+  # брать пакет, и установка падает с «Unable to locate package».
+  if command -v apt-get >/dev/null 2>&1 \
+     && apt-get update >>"$LOG" 2>&1 \
+     && apt-get install -y --no-install-recommends x11-xkb-utils >>"$LOG" 2>&1; then
+    say "x11-xkb-utils установлен — русская раскладка будет после перезагрузки"
+  else
+    say "ПРОБЛЕМА: не удалось поставить x11-xkb-utils (нужна сеть)"
+    problems=$((problems + 1))
+  fi
+fi
+
+# ── ЧАТ: МОЖЕТ ЛИ СИСТЕМА ОТВЕЧАТЬ ─────────────────────────────────────────
+# Без websockets сервер поднимается, но чат молчит — ровно это и случилось.
+# Проверяем и лечим: это дешевле, чем ещё один час диагностики.
+if [ -x /opt/sparkos/venv/bin/python ]; then
+  if ! /opt/sparkos/venv/bin/python -c "import websockets" >/dev/null 2>&1; then
+    say "ПРОБЛЕМА: в окружении нет websockets — чат не сможет отвечать"
+    /opt/sparkos/venv/bin/pip install -q --timeout 20 --retries 0 websockets \
+        >>"$LOG" 2>&1 \
+      && say "websockets установлен — чат заработает после перезагрузки" \
+      || { say "исправить не удалось (нужна сеть)"; problems=$((problems + 1)); }
+  fi
+  if ! /opt/sparkos/venv/bin/python -c "import llama_cpp" >/dev/null 2>&1; then
+    say "ПРОБЛЕМА: нет движка моделей (llama_cpp) — ответы генерировать нечем"
+    problems=$((problems + 1))
+  fi
+fi
+
+# владелец домашней папки: rsync при установке мог оставить root
+if [ "$(stat -c %U /home/spark 2>/dev/null)" != "spark" ]; then
+  say "ПРОБЛЕМА: /home/spark принадлежит не spark — исправляю"
+  chown -R spark:spark /home/spark 2>/dev/null || true
+fi
+
+if [ "$problems" -eq 0 ]; then
+  say "проверки целостности: всё на месте"
+else
+  say "проверки целостности: проблем — $problems (см. выше)"
+fi
+
+# ── 6. ФИНАЛ ────────────────────────────────────────────────────────────────
+if [ ! -f "$FIRST_RUN_FLAG" ]; then
+  touch "$FIRST_RUN_FLAG" 2>/dev/null || true
+  say "первая настройка системы завершена"
+  echo "[SparkOS] Система настроена. Осталось скачать модель — это в разделе «Модели»." \
+    >/dev/tty1 2>/dev/null || true
+fi
+
+exit 0

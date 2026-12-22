@@ -1,0 +1,27 @@
+[Unit]
+Description=SparkOS first-boot setup
+ConditionPathExists=!/var/lib/sparkos/.setup-done
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sparkos-oobe
+RemainAfterExit=yes
+
+# ── TimeoutStartSec ──────────────────────────────────────────────────────
+# Здесь стояло 0, а в systemd 0 = ЖДАТЬ БЕСКОНЕЧНО. Скрипт setup лезет в
+# сеть (pip, скачивание модели), и без интернета служба висела вечно:
+#     Job sparkos-setup.service/start running (57s / no limit)
+# Экран застревал на «ставлю ядро локальных моделей», интерфейс не
+# появлялся. Проверено в QEMU 02.12.2026.
+#
+# Теперь предел 8 минут: если сеть есть — всё успевает, если нет —
+# через 8 минут загрузка идёт дальше, интерфейс открывается без модели
+# (в нём будет сказано, что модель не скачана).
+TimeoutStartSec=8min
+# не убивать жёстко: даём скрипту дописать флаг и завершиться
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

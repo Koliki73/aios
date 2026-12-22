@@ -1,0 +1,119 @@
+# ── минимальная база Debian (без рабочего стола) ──
+systemd-sysv
+linux-image-amd64
+firmware-linux-free
+firmware-linux-nonfree
+# явно, хотя и приходит как зависимость firmware-linux-nonfree:
+# без прошивки AMD/Intel GPU на многих машинах — чёрный экран
+firmware-amd-graphics
+firmware-iwlwifi
+firmware-realtek
+firmware-atheros
+firmware-brcm80211
+# ВНИМАНИЕ: firmware-mediatek появился только в trixie.
+# В bookworm такого пакета НЕТ — его присутствие роняет сборку:
+#   E: Unable to locate package firmware-mediatek
+# Для MediaTek/Ralink в bookworm используйте firmware-misc-nonfree
+#(он уже включён строкой firmware-linux-nonfree)
+udev
+kmod
+pciutils
+usbutils
+console-setup
+locales
+keyboard-configuration
+# ── сеть ──
+network-manager
+wpasupplicant
+iw
+iproute2
+iputils-ping
+curl
+ca-certificates
+# ── Python-стек системы ──
+python3
+python3-venv
+python3-pip
+# CPU torch uses OpenMP at runtime; keep the loader in the target image.
+libgomp1
+# ── единственный графический клиент: браузер в режиме kiosk ──
+chromium
+# ── вывод окна: без X11/Wayland окно не появится ──
+# Chromium из Debian собран БЕЗ ozone/drm, поэтому нужен настоящий дисплей.
+# Xorg — основной и самый предсказуемый путь (работает с любым GPU),
+# weston — лёгкий резервный путь через DRM/KMS.
+xserver-xorg
+xserver-xorg-core
+xserver-xorg-video-amdgpu
+xserver-xorg-video-intel
+xserver-xorg-video-nouveau
+xserver-xorg-video-fbdev
+xserver-xorg-video-vesa
+xserver-xorg-input-all
+xserver-xorg-legacy
+xinit
+x11-xserver-utils
+# per-session Xauthority cookie; Xorg access control remains enabled
+xauth
+# x11-xkb-utils — это setxkbmap и xkbcomp. БЕЗ НЕГО РАСКЛАДКУ НЕ ПЕРЕКЛЮЧИТЬ:
+# человек 05.12.2026 написал «не могу переключиться на русскую раскладку»,
+# и был прав — в образе не было ни одного инструмента для этого. xkb-data
+# (раскладки ru/us) приходит зависимостью, но перечисляем явно: если его
+# выкинет обновление зависимостей, сборка упадёт с внятной ошибкой, а не
+# молча соберёт систему без русской раскладки.
+x11-xkb-utils
+xkb-data
+# xwd из x11-apps: сессия делает снимок экрана и сама проверяет, не пустой
+# ли он (одноцветное белое полотно = отрисовка не удалась). Без этого
+# «белое окно» видит только человек и только жалуется. Грабли #49.
+x11-apps
+weston
+libgl1-mesa-dri
+libglx-mesa0
+# ── ВИДЕОКАРТА ДЛЯ ДВИЖКА МОДЕЛЕЙ (Vulkan) ─────────────────────────────────
+# Движок llama.cpp, собранный с Vulkan, при импорте грузит libvulkan.so.1.
+# Без этих двух пакетов import llama_cpp падает с «libvulkan.so.1: cannot open
+# shared object file», и движок молча откатывается на процессор — то есть
+# видеокарта не работает, хотя колесо с Vulkan в образе. Проверено chroot'ом
+# 12.12.2026: установка колеса прошла, импорт упал именно на этом.
+#   libvulkan1        — загрузчик Vulkan (ICD loader)
+#   mesa-vulkan-drivers — драйверы: RADV (AMD), ANV (Intel), lavapipe (софт)
+libvulkan1
+mesa-vulkan-drivers
+fonts-dejavu-core
+fonts-noto
+fonts-noto-color-emoji
+# ── звук для ноутбуков (лишним не будет) ──
+alsa-utils
+pulseaudio
+# ── сохранение данных/установка на диск ──
+parted
+gdisk
+dosfstools
+# Без udisks2 кнопка «Подключить» видит раздел, но в минимальном образе
+# нечем выполнить безопасное пользовательское монтирование через udisksctl.
+# Эти помощники покрывают распространённые флешки FAT/exFAT/NTFS.
+udisks2
+exfatprogs
+ntfs-3g
+rsync
+grub2-common
+grub-efi-amd64-bin
+grub-pc-bin
+efibootmgr
+# sudo нужен установщику: мастер — веб-страница, сервер работает от spark
+# (uid 1000), и sparkos-install поднимает права через sudo -n. Без пакета
+# установка падала с кодом 1 сразу после нажатия «Установить», а обойти
+# было нечем: ни sudo, ни pkexec в образе не было.
+sudo
+# pkexec (из policykit-1) — для кнопки «разрешить установку пакета» в чате:
+# tools.py вызывает pkexec apt-get install. Без него эта кнопка не работала.
+policykit-1
+# hexdump (bsdmainutils) — установщик читает им SecureBoot-переменную,
+# чтобы понять, нужен ли подписанный shim
+bsdmainutils
+nano
+less
+xserver-xorg-video-qxl
+xserver-xorg-video-vmware
+xserver-xorg-video-cirrus

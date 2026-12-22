@@ -1,0 +1,15 @@
+[Unit]
+# Периодическая проверка: раз в сутки, спустя час после загрузки.
+# Час — чтобы не мешать человеку сразу после включения: он открывает чат,
+# а уборка подождёт. Если компьютер выключили раньше — таймер сработает
+# при следующей загрузке (Persistent=true помнит пропущенное время).
+Description=SparkOS maintenance timer (daily)
+
+[Timer]
+OnBootSec=1h
+OnUnitActiveSec=24h
+Persistent=true
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,147 @@
+﻿============================================================
+  Сборка SparkOS на Windows
+============================================================
+
+ЗАПУСК
+  1. Установите WSL с Debian — PowerShell ОТ АДМИНИСТРАТОРА:
+
+       wsl --install -d Debian
+
+     Перезагрузите компьютер.
+
+  2. Дважды кликните по build-windows.bat В ЭТОЙ ПАПКЕ (image).
+
+     Не переносите .bat в другое место: рядом с ним должен лежать
+     build-windows.ps1, а уровнем выше — папки sparkos\ и web\.
+
+ЧТО ПРОИСХОДИТ
+  Скрипт копирует проект внутрь Linux-файловой системы WSL
+  (~/sparkos-build), ставит live-build, собирает ISO и кладёт
+  готовый .iso в КОРЕНЬ проекта (рядом с папкой image).
+
+  Собирать прямо в C:\ нельзя: Windows-диск смонтирован с noexec,
+  и debootstrap внутри live-build на нём падает.
+
+ПЕРВЫМ ДЕЛОМ, ЕСЛИ ЧТО-ТО НЕ ТАК
+
+    build-windows.bat -Diagnose
+
+  Покажет: версию Windows, включена ли виртуализация, версию WSL,
+  список дистрибутивов. Это резко ускоряет разбор проблемы.
+
+КАКОЙ .wslconfig ПРАВИТЬ
+
+  Система читает РОВНО ОДИН файл:
+
+      %USERPROFILE%\.wslconfig        (например C:\Users\1koli\.wslconfig)
+
+  Всё остальное (в других папках, на других дисках) WSL игнорирует.
+  Проверить свой путь:   echo %USERPROFILE%
+
+  Автоматически (найдёт, сделает резервную копию, впишет nat):
+
+      build-windows.bat -NetFix
+
+  Или посмотреть, что где лежит, ничего не меняя:
+
+      build-windows.bat -Diagnose
+
+"Temporary failure resolving 'deb.debian.org'" (нет DNS в WSL)
+
+  Скрипт чинит это сам: прописывает DNS 1.1.1.1 / 8.8.8.8 и перезапускает
+  WSL. Если не помогло - почти всегда виноват mirrored-режим сети.
+
+  Файл %USERPROFILE%\.wslconfig откройте в Блокноте и уберите строку
+  networkingMode=mirrored (или замените на networkingMode=nat):
+
+      [wsl2]
+      networkingMode=nat
+
+  Сохраните, затем в PowerShell:
+
+      wsl --shutdown
+
+  Проверка руками:
+
+      wsl -d Debian -u root -- ping -c1 1.1.1.1
+      wsl -d Debian -u root -- getent hosts deb.debian.org
+
+  Ping по IP работает, по имени - нет: значит именно DNS.
+
+  Если интернет только через VPN/прокси - сборка в WSL не пройдёт,
+  используйте облако (docs\СБОРКА-ISO.md, раздел «Облако»).
+
+"wsl: Failed to translate 'G:\Scripts\'" / NativeCommandError
+
+  Причина: в переменной PATH вашей Windows есть папка на недоступном
+  диске (например G:\Scripts\, а диска G: нет). WSL пытается перевести
+  этот путь в Linux, не может и пишет предупреждение. PowerShell 5.1
+  считает ЛЮБОЙ вывод в stderr ошибкой и обрывает скрипт.
+
+  Исправлено в скрипте: недоступные папки на время сборки убираются
+  из PATH, а вывод wsl.exe больше не считается фатальной ошибкой.
+  На сборку это не влияло и раньше - она просто не начиналась.
+
+  Если хотите убрать причину насовсем:
+    Параметры системы -> Переменные среды -> Path ->
+    удалите строки с несуществующими дисками.
+
+"ДИСТРИБУТИВ РАБОТАЕТ В WSL 1, А НУЖЕН WSL 2"
+
+  live-build монтирует loop-устройства и делает chroot - на WSL 1 это
+  невозможно. Скрипт теперь переключает сам. Если не получилось:
+
+      wsl --set-version Ubuntu 2
+
+  Ошибка 0x80370102 / "Virtual Machine Platform" - значит виртуализация
+  выключена. Два места:
+
+    1) BIOS/UEFI: включите Intel VT-x / AMD SVM (SVM Mode), перезагрузка
+    2) Windows, PowerShell от админа:
+         dism.exe /online /enable-feature /featurename:VirtualMachinePlatform /all /norestart
+       перезагрузка, затем:
+         wsl --set-default-version 2
+
+  Проверить, включена ли виртуализация:  build-windows.bat -Diagnose
+
+"ВМЕСТО УСТАНОВКИ ПОЯВИЛАСЬ СПРАВКА wsl.exe"
+
+  Ваша WSL старая: она не знает "wsl --install -d Debian" и печатает
+  справку. Обновите её (PowerShell от администратора):
+
+      wsl --update
+      wsl --set-default-version 2
+      wsl --install -d Debian
+
+  Если "wsl --update" тоже печатает справку - включите компоненты вручную:
+
+      dism.exe /online /enable-feature /featurename:Microsoft-Windows-Subsystem-Linux /all /norestart
+      dism.exe /online /enable-feature /featurename:VirtualMachinePlatform /all /norestart
+
+  Перезагрузитесь. Затем поставьте Debian из Microsoft Store и запустите
+  build-windows.bat снова.
+
+"КРАКОЗЯБРЫ ВМЕСТО РУССКОГО ТЕКСТА"
+
+  Старый wsl.exe отдаёт UTF-16. Скрипт это обходит (WSL_UTF8=1 и
+  UTF-8 OutputEncoding), но если кракозябры всё равно лезут -
+  они только в выводе wsl.exe и на сборку не влияют.
+
+ЕСЛИ ОШИБКА
+  "Не нашёл корень проекта рядом со скриптом"
+      Распаковка неполная: нужны папки image\ И sparkos\ рядом.
+      Распакуйте архив заново целиком.
+
+  "wsl не найден"
+      wsl --install -d Debian  (от администратора), затем перезагрузка
+
+  "Не удалось установить live-build"
+      Проверьте интернет внутри WSL:
+      wsl -d Debian -u root -- ping -c1 deb.debian.org
+
+  Долго и непонятно — смотрите полный лог:
+      wsl -d Debian -u root cat /tmp/sparkos-build.log
+
+БЕЗ WSL
+  Docker Desktop:      bash image/build-docker.sh
+  Совсем без установки: GitHub Actions (см. docs/СБОРКА-ISO.md)

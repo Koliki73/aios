@@ -1,0 +1,56 @@
+#!/bin/sh
+# ══════════════════════════════════════════════════════════════════════════
+#  Сборка ISO SparkOS через live-build.
+#
+#  'noauto' ОБЯЗАТЕЛЕН. Без него получается бесконечная рекурсия:
+#  lb build -> запускает auto/config -> тот вызывает lb config ->
+#  lb config снова запускает auto/config -> ...  Сотни итераций,
+#  затем "tr: Argument list too long" и код возврата 126.
+#  С 'noauto' цепочка обрывается на первом же шаге.
+#  Результат: SparkOS-1.0-amd64.iso — загрузочный образ, который ставится
+#  на ПК/ноутбук и после установки открывает только чат.
+# ══════════════════════════════════════════════════════════════════════════
+set -e
+
+# ВАЖНО про --chroot-filesystem: только squashfs, НИКОГДА none.
+#
+# «none» означает «файловую систему не создавать»: chroot копируется в ISO
+# плоскими файлами (/bin, /etc, /dev прямо в корне образа). Такой ISO весит
+# 3,2 ГБ вместо 600 МБ, не содержит /live/filesystem.squashfs — и живая
+# система из него не загружается вовсе. Эта ошибка жила здесь и стоила
+# целой сборки; нашлась сравнением размера готового ISO с ожидаемым.
+#
+# Комментарий стоит ЗДЕСЬ, а не внутри команды: это sh, и внутри
+# многострочной команды символ # съедает обратный слеш — тогда следующая
+# строка выполняется как отдельная команда («--chroot-filesystem: not found»).
+
+# --apt-indices false: не тащить в образ списки пакетов apt — это 144 МБ.
+# Проверено 13.12.2026: live-build раскладывает эти списки заново уже ПОСЛЕ
+# chroot-хуков (chroot_archives на этапе binary), поэтому из хука их не
+# убрать — нужна именно эта опция. Она чистит списки в chroot_archives
+# remove, то есть до упаковки squashfs. Без списков apt работает как
+# обычно: любая установка начинается с `apt-get update`.
+lb config noauto \
+  --distribution bookworm \
+  --archive-areas "main contrib non-free non-free-firmware" \
+  --debian-installer live \
+  --debian-installer-gui false \
+  --debian-installer-distribution bookworm \
+  --bootappend-live "boot=live loglevel=4" \
+  --bootappend-install "quiet splash" \
+  --iso-application "SparkOS" \
+  --iso-preparer "SparkOS Project" \
+  --iso-publisher "sparkos.local" \
+  --iso-volume "SparkOS 1.0" \
+  --memtest none \
+  --linux-flavours amd64 \
+  --bootloader syslinux,grub-efi \
+  --firmware-binary true \
+  --firmware-chroot true \
+  --apt-options "--yes --no-install-recommends" \
+  --apt-recommends false \
+  --apt-indices false \
+  --chroot-filesystem squashfs \
+  --compression xz \
+  --image-name "SparkOS-1.0-amd64" \
+  "$@"

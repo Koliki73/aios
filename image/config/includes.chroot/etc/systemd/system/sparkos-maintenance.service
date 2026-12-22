@@ -1,0 +1,25 @@
+[Unit]
+# ─────────────────────────────────────────────────────────────────────────────
+#  Обслуживание SparkOS: первый старт + ежедневная проверка.
+#
+#  SparkOS — «дом для ИИ»: главный потребитель ресурсов здесь модель, а не
+#  окна. Поэтому система сама подстраивается под железо (swappiness, чистка
+#  диска, профиль ЦП/ОЗУ) и раз в сутки проверяет, что всё на месте.
+#
+#  Запуск НЕ держит загрузку: человек получает интерфейс, обслуживание идёт
+#  следом, с низким приоритетом.
+# ─────────────────────────────────────────────────────────────────────────────
+Description=SparkOS maintenance (setup on first boot, then daily)
+After=sparkos-setup.service sparkos-model.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sparkos-maintenance
+# Не держим сессию: если обслуживание задержится — не наша проблема
+TimeoutStartSec=10min
+Nice=15
+IOSchedulingClass=idle
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

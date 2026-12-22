@@ -1,0 +1,5 @@
+# SparkOS: no general sudo.  Only the fixed root dispatcher, with no argv.
+# Authentication and per-action confirmation happen in the web process; the
+# helper independently verifies the root-owned admin credential and allowlist.
+spark ALL=(root) NOPASSWD: /usr/local/libexec/sparkos-admin-helper ""
+Defaults:spark !requiretty

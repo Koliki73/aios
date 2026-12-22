@@ -1,0 +1,511 @@
+#!/bin/bash
+# ══════════════════════════════════════════════════════════════════════════════
+#  SparkOS · установка на чистый диск
+#
+#  Одна команда — вся система на диске. Без мастера на 12 экранов:
+#  никаких вопросов о локали, клавиатуре, часовом поясе, разделах,
+#  имени пользователя. Один пользователь (spark), одна система, один экран.
+#
+#  Запускается только фиксированным admin helper после аутентификации
+#  и явного подтверждения в веб-мастере. Это не пользовательская sudo-команда.
+#
+#  Что делает:
+#    GPT → [ESP 512 МБ FAT32][BIOS-boot 1 МБ][корень ext4 на весь остаток]
+#    переносит текущую live-систему (rsync), ставит GRUB (UEFI + BIOS),
+#    чистит следы live-режима, пишет fstab по UUID, перезагружается.
+#
+#  Защита:
+#    · отказывается трогать диск, с которого загрузились (флешку);
+#    · требует явного --yes (без него показывает план и ждёт подтверждения);
+#    · не трогает диски, смонтированные как рабочие (.sparkos не в счёте);
+#    · пишет журнал в /var/log/sparkos-install.log.
+# ══════════════════════════════════════════════════════════════════════════════
+set -uo pipefail
+
+LOG=/var/log/sparkos-install.log
+TARGET=/target
+DISK=""
+DRY_RUN=0
+ASSUME_YES=0
+ACK=""
+
+# ── куда ещё писать журнал ──────────────────────────────────────────────────
+# /var/log живёт в ПАМЯТИ (live-система в tmpfs) и исчезает при выключении.
+# Человек после неудачной установки заглядывает на флешку и не находит там
+# ни слова — именно это и случилось 01.12.2026.
+#
+# Поэтому дублируем журнал на загрузочный носитель: он всегда смонтирован
+# в /run/live/medium (или /lib/live/mount/medium) и на нём есть ~1 МБ
+# свободного места в корне ISO9660-раздела. Тогда журнал переживает
+# выключение питания и его можно прочитать на другом компьютере.
+LOG_COPIES=()
+for m in /run/live/medium /lib/live/mount/medium /run/live/mount/medium; do
+  if [ -d "$m" ] && [ -w "$m" ]; then
+    LOG_COPIES+=("$m/sparkos-install.log")
+    break
+  fi
+done
+# плюс домашний каталог spark — его перенесёт rsync, и он останется в
+# установленной системе (если дойдёт до копирования)
+if [ -d /home/spark ] && [ -w /home/spark ]; then
+  LOG_COPIES+=("/home/spark/sparkos-install.log")
+fi
+
+# Пишем ВО ВСЕ места сразу. Ошибку записи игнорируем: журнал не должен
+# ломать установку.
+_log_tee() {
+  local line="$1"
+  echo "$line"
+  echo "$line" >> "$LOG" 2>/dev/null || true
+  local c
+  for c in "${LOG_COPIES[@]+"${LOG_COPIES[@]}"}"; do
+    echo "$line" >> "$c" 2>/dev/null || true
+  done
+}
+
+say()  { _log_tee "[спарк-установка] $*"; }
+step() { echo; _log_tee "▸ $*"; }
+die()  { _log_tee "[спарк-установка] ОШИБКА: $*" >&2; exit 1; }
+
+# ── аргументы ────────────────────────────────────────────────────────────────
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --disk) DISK="$2"; shift 2 ;;
+    --disk=*) DISK="${1#*=}"; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --yes|-y) ASSUME_YES=1; shift ;;
+    --ack) ACK="${2:-}"; shift 2 ;;
+    --ack=*) ACK="${1#*=}"; shift ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    *) die "неизвестный аргумент: $1" ;;
+  esac
+done
+
+# ── 0. права ────────────────────────────────────────────────────────────────
+# Only the authenticated fixed admin helper may invoke this script as root.
+# Never self-elevate: general sudo for spark has been removed.
+if [ "$(id -u)" != "0" ]; then
+  die "запуск только через аутентифицированный SparkOS admin helper; прямой sudo запрещён"
+fi
+mkdir -p "$(dirname "$LOG")"; : > "$LOG"
+
+# ── 1. мы вообще в live-среде? ───────────────────────────────────────────────
+LIVE_MEDIA=""
+for m in /lib/live/mount/medium /run/live/medium; do
+  [ -d "$m" ] && LIVE_MEDIA=$(findmnt -n -o SOURCE --target "$m" 2>/dev/null) && break
+done
+ROOT_SRC=$(findmnt -n -o SOURCE --target / | sed 's/\[.*//')
+
+# Canonical block identity: by-id/by-path/mapper aliases must not bypass a
+# string comparison.  Failure is closed before any destructive operation.
+canonical_block() {
+  local dev
+  [ -n "${1:-}" ] || return 1
+  dev=$(readlink -f -- "$1" 2>/dev/null) || return 1
+  case "$dev" in /dev/*) ;; *) return 1 ;; esac
+  [ -b "$dev" ] || return 1
+  printf '%s\n' "$dev"
+}
+
+# диск, на котором живёт live-система (флешка) — его трогать нельзя
+live_disk() {
+  local src="$1" dev parent
+  [ -z "$src" ] && return 1
+  src="${src%%[*}"
+  dev=$(canonical_block "$src") || return 1
+  parent=$(lsblk -no PKNAME "$dev" 2>/dev/null) || return 1
+  parent=${parent%%$'\n'*}
+  if [ -n "$parent" ]; then
+    canonical_block "/dev/$parent"
+  else
+    local kind
+    kind=$(lsblk -no TYPE "$dev" 2>/dev/null) || return 1
+    [ "$kind" = "disk" ] || return 1
+    printf '%s\n' "$dev"
+  fi
+}
+
+# ── 2. какой диск ставим ─────────────────────────────────────────────────────
+if [ -z "$DISK" ]; then
+  echo
+  echo "  Диски в системе:"
+  lsblk -dno NAME,SIZE,MODEL,RM 2>/dev/null | while read -r n s m r; do
+    [ "${n:0:4}" = "loop" ] && continue
+    tag=""; [ "$r" = "1" ] && tag="  ← похоже на флешку/съёмный"
+    echo "    /dev/$n   $s   ${m:-—}$tag"
+  done
+  echo
+  read -rp "  Какой диск сделать SparkOS? (например /dev/nvme0n1): " DISK
+fi
+
+DISK=$(canonical_block "$DISK") || die "это не блочное устройство: ${DISK:-пустой путь}"
+
+[ -n "$LIVE_MEDIA" ] || die "не удалось определить live-носитель; установка запрещена fail-closed"
+LIVE_DISK=$(live_disk "$LIVE_MEDIA") || die "не удалось определить live-диск; установка запрещена"
+[ "$DISK" != "$LIVE_DISK" ] || die "Нельзя стирать live-диск $DISK"
+ROOT_DISK=$(live_disk "$ROOT_SRC" 2>/dev/null || true)
+[ -z "$ROOT_DISK" ] || [ "$DISK" != "$ROOT_DISK" ] || die "Нельзя стирать диск текущей корневой системы $DISK"
+
+# Any mounted target partition is a hard stop, including /, /home and /boot.
+# Canonicalize both findmnt and swapon names so an alias cannot evade either.
+while read -r p; do
+  [ -n "$p" ] || continue
+  PART=$(canonical_block "/dev/$p") || die "не удалось канонизировать раздел /dev/$p"
+  MP=$(findmnt -n -o TARGET "$PART" 2>/dev/null || true)
+  [ -z "$MP" ] || die "раздел $PART смонтирован в $MP — установка остановлена"
+  SWAP_ACTIVE=0
+  while read -r swap_dev _; do
+    [ -n "$swap_dev" ] || continue
+    swap_canon=$(canonical_block "$swap_dev" 2>/dev/null || true)
+    [ "$swap_canon" != "$PART" ] || SWAP_ACTIVE=1
+  done < <(swapon --show=NAME --noheadings 2>/dev/null)
+  [ "$SWAP_ACTIVE" = "0" ] || die "раздел $PART используется как swap — установка остановлена"
+done < <(lsblk -rno NAME "$DISK" | tail -n +2)
+
+DISK_MODEL=$(lsblk -dno MODEL "$DISK" | sed 's/ *$//')
+DISK_SIZE=$(lsblk -dbno SIZE "$DISK" | awk '{printf "%.0f ГБ", $1/1024/1024/1024}')
+
+UEFI=0
+[ -d /sys/firmware/efi ] && UEFI=1
+
+# Secure Boot включён? (байт 1 в efivar SecureBoot)
+SECUREBOOT=0
+for v in /sys/firmware/efi/efivars/SecureBoot-*; do
+  [ -e "$v" ] && [ "$(hexdump -v -e '4/1 "%d"' "$v" | awk '{print $4}')" = "1" ] && SECUREBOOT=1
+done
+
+echo
+echo "  ┌────────────────────────────────────────────────────────────┐"
+echo "  │  ВНИМАНИЕ: всё содержимое диска будет стёрто               │"
+echo "  │                                                            │"
+printf "  │  Диск:  %-52s│\n" "$DISK  ${DISK_MODEL:-—}  $DISK_SIZE"
+printf "  │  Схема: %-52s│\n" "GPT · ESP 512 МБ + BIOS-boot 1 МБ + root ext4"
+printf "  │  Загрузка: %-49s│\n" "$([ $UEFI = 1 ] && echo "UEFI$([ $SECUREBOOT = 1 ] && echo ' + Secure Boot (подписанный shim)')" || echo 'BIOS/UEFI-совместимо')"
+echo "  │  Данные из живой сессии (.sparkos: чаты, файлы, модели)     │"
+echo "  │  переносятся на новую систему.                             │"
+echo "  └────────────────────────────────────────────────────────────┘"
+
+if [ "$DRY_RUN" = "1" ]; then
+  say "режим плана: ничего не изменено"
+  exit 0
+fi
+
+if [ "$ASSUME_YES" = "1" ]; then
+  [ "$ACK" = "ERASE AND INSTALL SPARKOS" ] || die "--yes требует точный --ack 'ERASE AND INSTALL SPARKOS'"
+else
+  echo
+  read -rp "  Напишите СТЕРЕТЬ, чтобы продолжить: " ans
+  [ "$ans" = "СТЕРЕТЬ" ] || die "отменено"
+fi
+
+# ── 3. разметка ──────────────────────────────────────────────────────────────
+step "размечаю $DISK"
+command -v sgdisk >/dev/null || die "нет sgdisk (пакет gdisk)"
+umount -R "$TARGET" 2>/dev/null || true
+sgdisk --zap-all "$DISK" >/dev/null || die "не удалось очистить таблицу разделов"
+sgdisk -n 1:0:+512M -t 1:ef00 -c 1:SPARKEFI "$DISK" >/dev/null || die "не удалось создать ESP"
+sgdisk -n 2:0:+1M   -t 2:ef02 -c 2:SPARKBIOS "$DISK" >/dev/null || die "не удалось создать BIOS-раздел"
+sgdisk -n 3:0:0     -t 3:8300 -c 3:SparkOS "$DISK" >/dev/null || die "не удалось создать корневой раздел"
+
+sleep 1
+partprobe "$DISK" 2>/dev/null || partx -u "$DISK" 2>/dev/null || true
+# имена разделов: nvme0n1p1 / sda1
+if [ -e "${DISK}1" ]; then P1="${DISK}1"; P2="${DISK}2"; P3="${DISK}3"
+else P1="${DISK}p1"; P2="${DISK}p2"; P3="${DISK}p3"; fi
+for p in "$P1" "$P2" "$P3"; do [ -b "$p" ] || die "нет раздела $p"; done
+
+step "форматирую"
+mkfs.vfat -F32 -n SPARKEFI "$P1" >/dev/null || die "FAT32 не создался"
+mkfs.ext4 -q -L SparkOS -m 1 "$P3" || die "ext4 не создался"
+
+step "монтирую новую систему"
+# КАЖДЫЙ шаг проверяем. В скрипте нет `set -e` (и нельзя: отдельные команды
+# честно падают, а мы это обрабатываем), поэтому молчаливый сбой здесь —
+# самое опасное место установщика.
+mkdir -p "$TARGET" || die "не удалось создать $TARGET"
+mount "$P3" "$TARGET" || die "не удалось смонтировать $P3 в $TARGET"
+mkdir -p "$TARGET/boot/efi" || die "не удалось создать $TARGET/boot/efi"
+mount "$P1" "$TARGET/boot/efi" || die "не удалось смонтировать ESP $P1"
+
+# Контрольная проверка: корень новой системы ДОЛЖЕН быть на нашем разделе.
+# Без неё (так и было) при неудавшемся mount rsync копировал систему саму
+# в себя — на живую флешку — а скрипт рапортовал «ГОТОВО», и человек
+# перезагружался в пустоту. Поймано симуляцией 01.12.2026:
+#   mkdir: cannot create directory '/target': Permission denied
+#   ▸ копирую систему… → ГОТОВО. Система установлена.
+TARGET_SRC=$(findmnt -n -o SOURCE --target "$TARGET" 2>/dev/null || true)
+TARGET_SRC=${TARGET_SRC%%[*}
+TARGET_DEV=$(canonical_block "$P3") || die "не удалось канонизировать целевой раздел $P3"
+TARGET_SRC=$(canonical_block "$TARGET_SRC") || die "не удалось канонизировать источник $TARGET; установка остановлена"
+[ "$TARGET_SRC" = "$TARGET_DEV" ] || die "раздел $TARGET_DEV не смонтировался в $TARGET (там: $TARGET_SRC) — установка остановлена, чтобы не испортить флешку"
+
+# ── 4. перенос системы ───────────────────────────────────────────────────────
+step "копирую систему (это 1–3 минуты)"
+command -v rsync >/dev/null || die "нет rsync"
+rsync -aHAXx --info=progress2 \
+  --exclude={/dev/*,/proc/*,/sys/*,/run/*,/tmp/*,/cdrom/*,/media/*,/mnt/*,/target/*,/lost+found} \
+  --exclude=/home/spark/.config/sparkos-ui \
+  --exclude=/home/spark/.cache \
+  / "$TARGET"/ || die "копирование не удалось"
+# проверяем, что копия действительно похожа на систему
+[ -x "$TARGET/bin/bash" ] && [ -d "$TARGET/etc" ] \
+  || die "после копирования в $TARGET нет /bin/bash или /etc — копия негодная"
+mkdir -p "$TARGET"/{proc,sys,dev,run,tmp,media,mnt,cdrom}
+chmod 1777 "$TARGET/tmp"
+
+# ── 5. fstab, hostname, следы live ───────────────────────────────────────────
+step "настраиваю загрузку"
+UUID_ROOT=$(blkid -s UUID -o value "$P3")
+UUID_ESP=$(blkid -s UUID -o value "$P1")
+# Пустой UUID = сломанный fstab = система не загрузится. Раньше это не
+# проверялось вовсе.
+[ -n "$UUID_ROOT" ] || die "у $P3 нет UUID — fstab будет негодным"
+[ -n "$UUID_ESP" ]  || die "у $P1 нет UUID — fstab будет негодным"
+cat > "$TARGET/etc/fstab" <<EOF || die "не удалось записать fstab"
+UUID=$UUID_ROOT  /           ext4  errors=remount-ro  0 1
+UUID=$UUID_ESP   /boot/efi   vfat  umask=0077         0 1
+EOF
+echo sparkos > "$TARGET/etc/hostname"
+printf '127.0.0.1\tlocalhost\n127.0.1.1\tsparkos\n' > "$TARGET/etc/hosts"
+
+# live-boot/live-config в установленной системе не нужны
+if chroot "$TARGET" dpkg -l live-boot >/dev/null 2>&1; then
+  chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive \
+    apt-get -qq purge -y live-boot live-boot-initramfs-tools live-config live-config-systemd >/dev/null 2>&1 \
+    && say "следы live-режима удалены" || say "live-пакеты оставлены (не критично: без boot=live они не работают)"
+fi
+
+# ── 5.5. /proc /sys /dev в целевой системе ──────────────────────────────────
+# КРИТИЧНО ДЛЯ ЗАГРУЗЧИКА. Любая chroot-операция с GRUB и initramfs требует
+# этих трёх монтирований. Без них:
+#
+#   update-initramfs → не может определить модули, собирает мусор
+#   grub-install (UEFI) → grub-probe не находит устройство для /boot/efi:
+#       «cannot find a device for /boot/efi (is /dev mounted?)»
+#       потому что grub-probe читает /proc/mounts и /sys/dev/block
+#   grub-install (BIOS) → /dev/sda ВНУТРИ chroot просто не существует,
+#       ставить загрузочный код некуда
+#
+# Именно это и случилось на живой установке 01.12.2026: упали ОБА загрузчика
+# (BIOS и UEFI), установка остановилась на ~70% («ни один загрузчик не был
+# установлен»). Общий знаменатель был не прошивка, а chroot без этих узлов.
+step "готовлю chroot (proc, sys, dev)"
+mount -t proc  proc  "$TARGET/proc"  || die "не удалось смонтировать /proc в $TARGET"
+mount -t sysfs sysfs "$TARGET/sys"   || die "не удалось смонтировать /sys в $TARGET"
+# /dev берём bind-монтированием «живого»: так в chroot видны и /dev/sda*, и
+# /dev/tty, и /dev/urandom. mknod-копия не годится: grub-probe смотрит ещё
+# и на /sys/dev/block, а нумерация должна совпадать с настоящей.
+mount --bind /dev "$TARGET/dev"      || die "не удалось смонтировать /dev в $TARGET"
+mount --bind /dev/pts "$TARGET/dev/pts" 2>/dev/null || true
+mount -t tmpfs tmpfs "$TARGET/dev/shm"  2>/dev/null || true
+
+# Гасим эти монтирования при любом выходе (в том числе при die): иначе
+# umount -R в конце не сработает, а /target останется «занятым».
+cleanup_chroot() {
+  umount -R "$TARGET/dev/shm" 2>/dev/null || true
+  umount -R "$TARGET/dev/pts" 2>/dev/null || true
+  umount -R "$TARGET/dev"      2>/dev/null || true
+  umount -R "$TARGET/sys"      2>/dev/null || true
+  umount -R "$TARGET/proc"     2>/dev/null || true
+}
+trap cleanup_chroot EXIT INT TERM
+
+for n in proc sys dev; do
+  mountpoint -q "$TARGET/$n" || die "/$n не смонтировался в $TARGET — chroot не сможет работать"
+done
+
+# ── 6. загрузчик ─────────────────────────────────────────────────────────────
+step "ставлю GRUB"
+# initramfs ОБЯЗАН пересобраться: мы только что удалили live-boot, а старый
+# initramfs ссылается на его скрипты. Если он останется прежним, установленная
+# система может не загрузиться. Поэтому мало «сказать» — проверяем результат.
+# Вывод сохраняем (не в /dev/null): именно здесь чаще всего всплывает
+# «/proc не смонтирован» или «нет места в /boot».
+# Резервный путь — только если известно имя пакета. Пустая подстановка
+# («dpkg-reconfigure linux-image-») задаёт интерактивный вопрос и может
+# ждать ввода вечно: установка в фоне без stdin просто зависает.
+# Один раз это уже случилось в симуляции — не повторяем.
+KVER=$(ls "$TARGET"/boot/vmlinuz-* 2>/dev/null | head -1 | sed 's|.*/vmlinuz-||')
+if xc "initramfs" chroot "$TARGET" update-initramfs -u -k all; then
+  :
+elif [ -n "$KVER" ]; then
+  xc "initramfs ($KVER)" chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive \
+    dpkg-reconfigure "linux-image-$KVER" \
+    || die "initramfs пересобрать не удалось; установка не считается успешной"
+else
+  die "версию ядра определить не удалось (нет /boot/vmlinuz-*)"
+fi
+if ! ls "$TARGET"/boot/initrd.img-* >/dev/null 2>&1; then
+  ls -la "$TARGET/boot/" 2>/dev/null | tail -5 | while IFS= read -r ln; do say "   │ $ln"; done
+  die "в $TARGET/boot нет initrd.img-* — загрузка не подтверждена"
+fi
+
+# Счётчик успешных загрузчиков: установка считается удачной, только если
+# хотя бы один реально поставлен. Раньше при UEFI=0 и провале BIOS-загрузчика
+# скрипт всё равно говорил «ГОТОВО», и человек перезагружался в пустоту.
+BOOTLOADERS=0
+
+# Вспомогательная функция: выполнить команду в chroot и СОХРАНИТЬ её вывод.
+#
+# ПОЧЕМУ НЕ `>/dev/null 2>&1`. Именно из-за этого 01.12.2026 установка
+# остановилась на «ни один загрузчик не установился», а в журнале не было
+# ни слова о причине: весь вывод grub-install был выброшен в /dev/null.
+# Теперь вывод идёт в журнал (и оттуда — в мастер, в поле «строка»),
+# а последние строки дополнительно на экран.
+xc() {   # xc <подпись> <команда...>
+  local tag="$1"; shift
+  local out
+  out=$("$@" 2>&1)
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    say "$tag: ОШИБКА (код $rc)"
+    printf '%s\n' "$out" | tail -6 | while IFS= read -r ln; do
+      [ -n "$ln" ] && say "   │ $ln"
+    done
+  else
+    say "$tag: готово"
+  fi
+  return $rc
+}
+
+if [ "$UEFI" = "1" ]; then
+  if [ "$SECUREBOOT" = "1" ]; then
+    # С включённым Secure Boot прошивка загрузит только подписанный shim.
+    step "ставлю подписанный загрузчик (Secure Boot)"
+    if xc "shim (apt)" chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive \
+         apt-get -qq install -y shim-signed grub-efi-amd64-signed; then
+      xc "grub-efi (Secure Boot)" chroot "$TARGET" grub-install \
+        --target=x86_64-efi --efi-directory=/boot/efi \
+        --bootloader-id=SPARKOS --recheck \
+        && BOOTLOADERS=$((BOOTLOADERS + 1))
+      xc "grub-efi (съёмная копия)" chroot "$TARGET" grub-install \
+        --target=x86_64-efi --efi-directory=/boot/efi \
+        --bootloader-id=SPARKOS --removable \
+        && BOOTLOADERS=$((BOOTLOADERS + 1))
+      say "UEFI + Secure Boot: shim → GRUB → SparkOS"
+    else
+      die "Secure Boot включён, но подписанный shim не установлен. Повторите с интернетом или явно отключите Secure Boot; неподписанный fallback запрещён"
+    fi
+  else
+    # --removable работает на любом UEFI без записи в NVRAM: самый надёжный путь
+    xc "grub-efi" chroot "$TARGET" grub-install \
+      --target=x86_64-efi --efi-directory=/boot/efi \
+      --bootloader-id=SPARKOS --removable --recheck \
+      && BOOTLOADERS=$((BOOTLOADERS + 1)) \
+      && say "UEFI-загрузчик: /boot/efi/EFI/BOOT/BOOTX64.EFI"
+  fi
+fi
+
+# BIOS-загрузчик пробуем всегда: на машине без UEFI это единственный путь
+step "ставлю BIOS-загрузчик"
+xc "grub-pc (apt)" chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive \
+   apt-get -qq install -y grub-pc || true
+# Путь к диску передаём как /dev/sdX и проверяем, что он ВИДЕН внутри chroot —
+# именно этого не хватало: без bind-монтирования /dev здесь было пусто.
+if [ -b "$TARGET$DISK" ]; then
+  xc "grub-i386-pc" chroot "$TARGET" grub-install --target=i386-pc --recheck "$DISK" \
+    && BOOTLOADERS=$((BOOTLOADERS + 1)) \
+    && say "BIOS-загрузчик: MBR $DISK"
+else
+  say "BIOS-загрузчик пропущен: $DISK не виден внутри chroot ($TARGET$DISK)"
+fi
+
+# Verify the firmware-appropriate boot artifacts, not merely a command's exit.
+if [ "$UEFI" = "1" ]; then
+  if [ ! -s "$TARGET/boot/efi/EFI/BOOT/BOOTX64.EFI" ] && \
+     [ ! -s "$TARGET/boot/efi/EFI/SPARKOS/grubx64.efi" ]; then
+    die "UEFI-загрузчик не создал проверяемый EFI-файл; установка неуспешна"
+  fi
+elif [ ! -s "$TARGET/boot/grub/i386-pc/core.img" ]; then
+  die "BIOS-загрузчик не создал core.img; установка неуспешна"
+fi
+
+# Ни одного загрузчика = система не загрузится. Сообщаем причину, а не только факт.
+if [ "$BOOTLOADERS" -eq 0 ]; then
+  say ""
+  say "  ─── почему не получилось ───────────────────────────────────────"
+  say "  UEFI в этой системе: $([ "$UEFI" = 1 ] && echo да || echo нет)"
+  say "  Secure Boot:         $([ "$SECUREBOOT" = 1 ] && echo включён || echo выключен)"
+  say "  /proc /sys /dev в $TARGET: $(
+        for n in proc sys dev; do mountpoint -q "$TARGET/$n" && printf '%s ' "/$n"; done)"
+  say "  Установленные пакеты grub:"
+  chroot "$TARGET" dpkg -l 'grub*' 2>/dev/null | awk '/^ii/{print "     " $2, $3}' | head -8
+  say "  Полный журнал: $LOG"
+  say "  ───────────────────────────────────────────────────────────────"
+  die "ни один загрузчик не установился — система не загрузится"
+fi
+
+xc "grub-mkconfig" chroot "$TARGET" grub-mkconfig -o /boot/grub/grub.cfg \
+  || die "grub.cfg не создан — без него система не загрузится (журнал: $LOG)"
+
+# Проверяем, что меню загрузки действительно появилось и в нём есть ядро
+if ! grep -q "menuentry" "$TARGET/boot/grub/grub.cfg" 2>/dev/null; then
+  die "grub.cfg создан, но в нём нет ни одного menuentry (журнал: $LOG)"
+fi
+say "меню загрузки: $(grep -c menuentry "$TARGET/boot/grub/grub.cfg") пунктов"
+
+# ── 7. финал ─────────────────────────────────────────────────────────────────
+step "завершаю"
+# ── СБРОС НА ДИСК. БЕЗ ЭТОГО — «SQUASHFS error» ПОСЛЕ ПЕРЕЗАГРУЗКИ ──────────
+# `sync` без аргументов в Linux НЕ ждёт завершения записи: он лишь запускает
+# её и возвращается. rsync только что залил ~1,6 ГБ, часть данных ещё лежала
+# в кэше страниц, когда человек читал «ГОТОВО, выньте флешку». Он вынимал
+# носитель, но система продолжала ПИСАТЬ на флешку (tmpfs-записи live-сеанса,
+# журналы) — и выдёргивание обрывало эти записи.
+#
+# Последствие видели 02.12.2026 на реальном железе: ядро после перезагрузки
+# засыпало экран строками
+#     SQUASHFS error: Unable to read page, block 2b8c6cf7, size 7794
+#     SQUASHFS error: Unable to read fragment cache entry [2b8c6cf7]
+# каждые 5 секунд. Эти строки пишет ЯДРО, когда читает live-образ с флешки
+# и упирается в повреждённый блок.
+#
+# Правильный порядок: (1) дождаться, пока запись реально дойдёт до диска,
+# (2) отмонтировать всё, (3) и только потом сказать «вынимайте».
+step "сбрасываю данные на диск (не вынимайте флешку!)"
+sync || die "sync failed; установка не подтверждена"
+# syncfs на каждый реальный носитель, не только на корень
+for d in / /boot/efi /target; do sync -f "$d" 2>/dev/null || die "sync -f $d failed"; done
+sync || die "final sync failed"
+umount -R "$TARGET" 2>/dev/null || die "не удалось отмонтировать $TARGET; установка не подтверждена"
+# Ждём, пока ядро опустошит все очереди записи. Без этого «ГОТОВО»
+# появляется раньше, чем последний блок лёг на диск.
+say "жду окончания записи (это несколько секунд)…"
+tries=0
+while [ "$tries" -lt 60 ]; do
+  # Dirty = сколько БАЙТ ещё не записано на носители. Ноль = можно вынимать.
+  dirty=$(awk '/^Dirty:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  writing=$(awk '/^Writeback:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  [ "${dirty:-0}" -eq 0 ] && [ "${writing:-0}" -eq 0 ] && break
+  sleep 0.5
+  tries=$((tries + 1))
+done
+[ "${dirty:-1}" -eq 0 ] && [ "${writing:-1}" -eq 0 ] || die "writeback не завершился за 30 секунд; не сообщаем ложный успех"
+sync || die "final sync failed"
+say "запись завершена (${tries}×0.5 c ожидания, Dirty=${dirty:-0} КБ)"
+say "ГОТОВО. Система установлена на $DISK ($DISK_MODEL, $DISK_SIZE)."
+say "Журнал установки: $LOG (и копия на флешке: /sparkos-install.log)"
+
+# ── КАК ПРАВИЛЬНО ПЕРЕЗАГРУЗИТЬСЯ ───────────────────────────────────────────
+# Раньше здесь было просто «выньте флешку и перезагрузитесь». На живом
+# железе (02.12.2026) это привело к путанице: человек вынул флешку, нажал
+# «Перезагрузиться» в мастере — и получил экран с ошибками squashfs.
+#
+# Причина не в самой флешке, а в ПОРЯДКЕ: пока жива live-сессия, флешка
+# ОСТАЁТСЯ СМОНТИРОВАННОЙ (корень системы — это overlay поверх неё). Если
+# выдернуть её ДО перезагрузки, ядро продолжает читать с исчезнувшего
+# устройства — отсюда «Unable to read page / fragment cache entry».
+#
+# Поэтому: сначала перезагрузка, потом флешка. И пишем это явно.
+say ""
+say "  ── сначала перезагрузка, ПОТОМ флешка ────────────────────────"
+say "  Вынимать флешку ДО перезагрузки нельзя: пока система работает,"
+say "  она читает с неё. Сначала перезагрузитесь, и уже в меню"
+say "  загрузки/BIOS выберите загрузку с диска."
+say ""
+say "  Если хотите вынуть прямо сейчас — используйте кнопку"
+say "  «Перезагрузиться» в мастере: она отмонтирует носитель и"
+say "  перезагрузит компьютер сама."
+say "  ──────────────────────────────────────────────────────────────"
+echo "__SPARKOS_INSTALL_DONE__" | tee -a "$LOG"
+exit 0

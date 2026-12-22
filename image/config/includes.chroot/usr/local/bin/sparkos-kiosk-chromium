@@ -1,0 +1,47 @@
+#!/bin/bash
+# Single SparkOS kiosk client shared by Xorg and Weston.
+# Chromium's sandbox stays enabled; a failure is reported by sparkos-session.
+set -uo pipefail
+
+URL=${SPARKOS_KIOSK_URL:-${1:-http://127.0.0.1:7077/}}
+case "$URL" in
+  http://127.0.0.1:7077/|http://127.0.0.1:7077/setup) ;;
+  *) echo "SparkOS: запрещён non-loopback или неизвестный kiosk URL" >&2; exit 64 ;;
+esac
+if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ]; then
+  echo "SparkOS: небезопасный HOME для kiosk profile" >&2
+  exit 64
+fi
+
+PROFILE="$HOME/.config/sparkos-ui"
+if [ -L "$PROFILE" ]; then
+  echo "SparkOS: symlink kiosk profile запрещён" >&2
+  exit 65
+fi
+mkdir -p "$PROFILE" || exit 73
+chmod 700 "$PROFILE" || exit 73
+
+CHROME=""
+for candidate in chromium chromium-browser google-chrome; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    CHROME=$(command -v "$candidate")
+    break
+  fi
+done
+if [ -z "$CHROME" ]; then
+  echo "SparkOS: Chromium не найден" >&2
+  exit 69
+fi
+
+exec "$CHROME" \
+  --kiosk \
+  --app="$URL" \
+  --no-first-run --no-default-browser-check \
+  --disable-translate --disable-infobars --disable-pinch \
+  --user-data-dir="$PROFILE" \
+  --password-store=basic \
+  --disable-dev-shm-usage \
+  --disable-gpu \
+  --disable-gpu-compositing \
+  --disable-software-rasterizer=0 \
+  --use-gl=swiftshader

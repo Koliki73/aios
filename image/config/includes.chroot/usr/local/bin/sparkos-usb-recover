@@ -1,0 +1,120 @@
+#!/bin/bash
+# ══════════════════════════════════════════════════════════════════════════════
+#  SparkOS · что случилось с флешкой после неудачной установки
+#
+#  Запускать из ЖИВОЙ системы (загрузившись с флешки), в терминале
+#  Ctrl+Alt+F2. Показывает:
+#    1. на что теперь похожа флешка;
+#    2. журнал последней установки, если он уцелел;
+#  3. где искать журнал и какой supported recovery path использовать.
+#
+#  Это read-only диагностика. Destructive --wipe удалён: он не проходил через
+#  fixed admin helper и был несовместим с narrow sudoers.
+#
+#    /usr/local/bin/sparkos-usb-recover     # без sudo, только посмотреть
+# ══════════════════════════════════════════════════════════════════════════════
+set -uo pipefail
+
+C_B=$'\e[1m'; C_D=$'\e[2m'; C_G=$'\e[32m'; C_Y=$'\e[33m'; C_R=$'\e[31m'; C_0=$'\e[0m'
+say()  { echo "$*"; }
+hdr()  { echo; echo "${C_B}$*${C_0}"; echo "${C_D}────────────────────────────────────────────${C_0}"; }
+
+if [ "$#" -ne 0 ]; then
+  echo "sparkos-usb-recover: аргументы и --wipe отключены; это read-only диагностика" >&2
+  echo "Для установки используйте authenticated web wizard и fixed admin helper." >&2
+  exit 2
+fi
+
+# ── 1. чем загрузились ───────────────────────────────────────────────────────
+hdr "1. Откуда загружена система"
+LIVE=""
+for m in /run/live/medium /lib/live/mount/medium; do
+  [ -d "$m" ] && LIVE="$m" && break
+done
+if [ -n "$LIVE" ]; then
+  SRC=$(findmnt -n -o SOURCE --target "$LIVE" 2>/dev/null)
+  DEV=$(readlink -f "$SRC" 2>/dev/null)
+  DISK=$(lsblk -no PKNAME "$DEV" 2>/dev/null | head -1)
+  say "  загрузочный носитель: $LIVE  ← $DEV"
+  [ -n "$DISK" ] && say "  это диск: ${C_B}/dev/$DISK${C_0} — ${C_Y}его не трогаем${C_0}"
+else
+  say "  live-носитель не найден — похоже, система уже установлена на диск"
+fi
+
+# ── 2. все диски ─────────────────────────────────────────────────────────────
+hdr "2. Диски в системе"
+printf "  %-12s %-8s %-4s %-22s %s\n" "УСТРОЙСТВО" "РАЗМЕР" "СЪЁМ" "МОДЕЛЬ" "ЧТО ЗАПИСАНО"
+while read -r n size model rm; do
+  [ -z "$n" ] && continue
+  case "$n" in loop*|zram*|sr*) continue;; esac
+  tag=""; [ "$rm" = "1" ] && tag="да"
+  layout=$(lsblk -rno NAME,SIZE,FSTYPE,LABEL "/dev/$n" 2>/dev/null | tail -n +2 \
+           | awk '{printf "%s(%s%s) ", $1, ($2==""?"?":$2), ($3==""?"":"/"$3)}')
+  printf "  %-12s %-8s %-4s %-22s %s\n" "/dev/$n" "$size" "$tag" "${model:0:22}" "${layout:-нет разделов}"
+done < <(lsblk -dno NAME,SIZE,MODEL,RM 2>/dev/null)
+
+# ── 3. журнал установки ──────────────────────────────────────────────────────
+hdr "3. Журнал последней установки"
+FOUND=0
+for f in /var/log/sparkos-install.log \
+         /run/live/medium/sparkos-install.log \
+         /lib/live/mount/medium/sparkos-install.log \
+         /home/spark/sparkos-install.log; do
+  if [ -s "$f" ]; then
+    FOUND=1
+    say "  ${C_G}найден: $f${C_0} (строк: $(wc -l < "$f"))"
+  fi
+done
+
+if [ "$FOUND" = "0" ]; then
+  say "  ${C_Y}журнала нет.${C_0}"
+  say ""
+  say "  Так бывает по двум причинам:"
+  say "    • система уже перезагружалась — /var/log в live-режиме живёт в"
+  say "      памяти (tmpfs) и исчезает при выключении;"
+  say "    • журнал писался версией установщика ДО 01.12.2026 — тогда он"
+  say "      не дублировался на флешку вообще."
+  say ""
+  say "  В новых сборках установщик пишет копию в корень флешки:"
+  say "    /run/live/medium/sparkos-install.log"
+else
+  say ""
+  # самая полезная часть — ошибки и вывод grub
+  say "  ${C_B}Ошибки и причины:${C_0}"
+  grep -nE "ОШИБКА|error|Error|ERROR|cannot|failed|не удалось|не виден|пропущен" "$f" 2>/dev/null \
+    | tail -20 | sed 's/^/    /' || say "    (строк с ошибками нет)"
+  say ""
+  say "  ${C_D}последние 15 строк целиком:${C_0}"
+  tail -15 "$f" | sed 's/^/    /'
+  say ""
+  say "  Полный файл: $f"
+fi
+
+# ── 4. почему флешка не видна в Проводнике ───────────────────────────────────
+hdr "4. Почему флешка «пропала» из Проводника"
+if [ -n "${DISK:-}" ]; then
+  say "  Установка успела выполнить ${C_B}sgdisk --zap-all${C_0}: старая разметка"
+  say "  (ISO9660 — так записывают загрузочные флешки) стёрта, и создана новая:"
+  say ""
+  lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT "/dev/$DISK" 2>/dev/null | sed 's/^/    /'
+  say ""
+  say "    раздел 1 → ESP, FAT32, 512 МБ — сюда должен был лечь GRUB;"
+  say "               он туда ${C_R}не попал${C_0}, поэтому раздел пуст;"
+  say "    раздел 2 → корень, ext4 — ${C_Y}Windows не читает ext4${C_0},"
+  say "               поэтому «Управление дисками» показывает его как"
+  say "               «не распределено», а Проводник не даёт букву."
+  say ""
+  say "  ${C_G}Это НЕ поломка флешки.${C_0} Данные целы, разметка рабочая."
+fi
+
+# ── 5. supported recovery path ───────────────────────────────────────────────
+hdr "5. Как восстановить носитель"
+say "  Эта утилита больше не выполняет dd, mount, umount, sgdisk, wipefs или reboot."
+say "  Для переустановки загрузитесь с live USB и откройте /setup: authenticated"
+say "  web wizard повторно проверит admin credential, canonical identity диска,"
+say "  expected size/model и точное подтверждение перед вызовом fixed helper."
+say "  Отдельное стирание/запись образа выполняйте только проверенным native tool"
+say "  на disposable носителе после backup; этот review не certifies такой путь."
+say ""
+
+echo

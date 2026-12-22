@@ -1,0 +1,188 @@
+#!/bin/bash
+# ══════════════════════════════════════════════════════════════════════════════
+#  SparkOS · sparkos-doctor
+#
+#  Показывает ЧЕЛОВЕЧЕСКИМ языком, что с этой машиной: видео, USB-контроллер,
+#  экран, ядро SparkOS. Запускать из аварийного терминала (Ctrl+Alt+F2) или
+#  с установленной системы. Ничего не меняет — только читает.
+# ══════════════════════════════════════════════════════════════════════════════
+set -uo pipefail
+
+line()  { printf '  %s\n' "─────────────────────────────────────────────────────────"; }
+head2() { echo; echo "  ● $*"; }
+ok()    { printf '    ✓ %s\n' "$*"; }
+bad()   { printf '    ✗ %s\n' "$*"; }
+warn()  { printf '    ! %s\n' "$*"; }
+info()  { printf '      %s\n' "$*"; }
+
+clear 2>/dev/null || true
+echo
+echo "  ╔═════════════════════════════════════════════════════════╗"
+echo "  ║   SparkOS · что с этой машиной                          ║"
+echo "  ╚═════════════════════════════════════════════════════════╝"
+
+# ── 1. Ядро и командная строка ──────────────────────────────────────────────
+head2 "Система"
+info "ядро:   $(uname -r)"
+info "команда: $(cat /proc/cmdline 2>/dev/null)"
+case "$(cat /proc/cmdline 2>/dev/null)" in
+  *nomodeset*) warn "загружено с nomodeset — видео работает без драйвера (только для диагностики)" ;;
+esac
+
+# ── 2. Видео ────────────────────────────────────────────────────────────────
+head2 "Видеокарта и экран"
+if command -v lspci >/dev/null; then
+  GPU=$(lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' | head -3)
+  if [ -n "$GPU" ]; then
+    echo "$GPU" | while IFS= read -r l; do info "$l"; done
+  else
+    warn "видеокарта не найдена в PCI"
+  fi
+fi
+
+if ls /dev/dri/card* >/dev/null 2>&1; then
+  ok "видеоустройство доступно: $(ls /dev/dri/card* 2>/dev/null | tr '\n' ' ')"
+else
+  bad "/dev/dri/card* нет — ядро не подняло видеодрайвер"
+  info "частая причина: не хватает прошивки (firmware-amd-graphics / i915)"
+fi
+
+if command -v glxinfo >/dev/null; then :; fi
+DRI_DRV=$(ls /usr/lib/x86_64-linux-gnu/dri/*_dri.so 2>/dev/null | wc -l)
+if [ "$DRI_DRV" -gt 0 ]; then ok "драйверы Mesa на месте ($DRI_DRV файлов)"; else bad "Mesa не установлена"; fi
+
+if [ -d /lib/firmware/amdgpu ] || [ -d /lib/firmware/radeon ]; then
+  ok "прошивка AMD на месте"
+else
+  warn "прошивки AMD нет (нужна для Radeon/APU)"
+fi
+if [ -d /lib/firmware/i915 ]; then ok "прошивка Intel на месте"; else info "прошивки Intel нет"; fi
+if [ -d /lib/firmware/nvidia ]; then ok "прошивка NVIDIA на месте"; else info "прошивки NVIDIA нет (для nouveau она не нужна)"; fi
+
+# ── 2б. ДВИЖОК МОДЕЛЕЙ: СЧИТАЕТ НА ВИДЕОКАРТЕ ИЛИ НА ПРОЦЕССОРЕ? ────────────
+# Без этой проверки человек не понимает, почему ответы медленные: настройка
+# «слоёв на видеокарту» в интерфейсе есть, но работает она только если в
+# системе лежит библиотека libggml-vulkan.so и загрузчик libvulkan.so.1.
+head2 "Движок моделей и видеокарта"
+APP_VENV=/opt/sparkos/venv
+if [ -x "$APP_VENV/bin/python" ]; then
+  if "$APP_VENV/bin/python" -c "import llama_cpp" >/dev/null 2>&1; then
+    ok "движок моделей установлен ($("$APP_VENV/bin/python" -c 'import llama_cpp;print(llama_cpp.__version__)' 2>/dev/null))"
+    LC_LIB=$("$APP_VENV/bin/python" -c "import llama_cpp,os;print(os.path.join(os.path.dirname(llama_cpp.__file__),'lib'))" 2>/dev/null)
+    if ls "$LC_LIB"/libggml-vulkan.so* >/dev/null 2>&1; then
+      if ls /usr/lib/x86_64-linux-gnu/libvulkan.so.1 >/dev/null 2>&1; then
+        ok "движок собран с Vulkan, загрузчик Vulkan на месте — видеокарта будет использоваться"
+      else
+        bad "движок с Vulkan, но НЕТ libvulkan.so.1 (пакет libvulkan1) — считает процессор"
+      fi
+      if ls /usr/lib/x86_64-linux-gnu/libvulkan_radeon.so >/dev/null 2>&1; then
+        ok "драйвер Vulkan для AMD (RADV) на месте"
+      elif ls /usr/lib/x86_64-linux-gnu/libvulkan_intel.so >/dev/null 2>&1; then
+        ok "драйвер Vulkan для Intel на месте"
+      else
+        warn "драйверов Vulkan нет (пакет mesa-vulkan-drivers) — карта не будет видна"
+      fi
+    else
+      info "движок БЕЗ Vulkan — считает только на процессоре"
+      info "  исправить: раздел «Модели» → кнопка «Починить движок»"
+    fi
+  else
+    bad "движок моделей НЕ импортируется — чат не ответит"
+    info "  лечится кнопкой «Починить» в разделе «Модели»"
+  fi
+else
+  bad "нет python-окружения /opt/sparkos/venv"
+fi
+
+# ── 2в. ЛОКАЛЬНЫЙ IMAGE RUNTIME ─────────────────────────────────────────────
+# Runtime ставится вместе с ОС. Отдельно после установки нужны только каталог
+# модели и её веса; отсутствие модели не означает, что пакеты надо ставить
+# вручную.
+head2 "Локальная генерация изображений"
+if [ -x "$APP_VENV/bin/python" ] && \
+   "$APP_VENV/bin/python" -c "import torch, diffusers, transformers, accelerate, safetensors, PIL" >/dev/null 2>&1; then
+  ok "image runtime установлен (torch + Diffusers + safetensors + Pillow)"
+  info "модель и веса проверяются отдельно в разделе «Модели»"
+else
+  bad "image runtime не импортируется — сборка ОС неполная"
+  info "требуются torch, diffusers, transformers, accelerate, safetensors и Pillow"
+fi
+
+# ── 3. Что может показать окно ──────────────────────────────────────────────
+head2 "Чем можно показать окно"
+for b in chromium Xorg startx weston; do
+  if command -v "$b" >/dev/null; then ok "$b найден"; else bad "$b НЕ найден"; fi
+done
+if grep -qi "ozone" /usr/lib/chromium/chromium 2>/dev/null; then
+  ok "chromium собран с Ozone"
+else
+  info "в chromium нет ozone/drm — окно выводится через Xorg/Weston (так и задумано)"
+fi
+
+# ── 4. USB / xHCI ───────────────────────────────────────────────────────────
+head2 "USB-контроллер (ошибка can't setup: -110)"
+if dmesg 2>/dev/null | grep -q "can't setup: -110"; then
+  bad "контроллер xHCI не отвечает (это и есть -110 = таймаут)"
+  info "адрес: $(dmesg 2>/dev/null | grep -o 'xhci_hcd [0-9a-f:.]*' | head -1)"
+  info "попробуйте: пункт меню «Без USB 3.0» либо «Один процессор»"
+  info "в BIOS: выключить USB 3.0 / XHCI Hand-off, обновить BIOS"
+else
+  ok "ошибок xHCI в журнале нет"
+fi
+if command -v lsusb >/dev/null; then
+  N=$(lsusb 2>/dev/null | wc -l)
+  if [ "$N" -gt 0 ]; then ok "USB-устройств видно: $N"; else warn "USB-устройств не видно вовсе"; fi
+fi
+
+# ── 5. Сессии и права ───────────────────────────────────────────────────────
+head2 "Права для окна"
+if id spark >/dev/null 2>&1; then
+  UID_SPARK=$(id -u spark)
+  ok "пользователь spark: uid=$UID_SPARK"
+  if [ "$UID_SPARK" -eq 1000 ]; then
+    ok "uid совпадает с /run/user/1000 — окно сможет стартовать"
+  else
+    bad "uid spark=$UID_SPARK, а сессия ждёт /run/user/1000"
+    info "исправление: sed -i 's|/run/user/1000|/run/user/$UID_SPARK|g' /usr/local/bin/sparkos-session"
+  fi
+  for g in video render input audio; do
+    getent group "$g" >/dev/null 2>&1 || continue
+    if id -nG spark | tr ' ' '\n' | grep -qx "$g"; then ok "spark в группе $g"
+    else warn "spark НЕ в группе $g" ; fi
+  done
+else
+  bad "пользователя spark нет — первая настройка не завершилась"
+fi
+[ -f /var/lib/sparkos/.setup-done ] && ok "первая настройка завершена" \
+  || bad "первая настройка НЕ завершена (нет /var/lib/sparkos/.setup-done)"
+if [ -x /opt/sparkos/venv/bin/python ]; then
+  ok "python-окружение есть"
+  /opt/sparkos/venv/bin/python -c "import fastapi, uvicorn" 2>/dev/null \
+    && ok "fastapi/uvicorn внутри окружения на месте" \
+    || bad "в окружении нет fastapi/uvicorn (pip не достучался до сети)"
+else
+  bad "нет /opt/sparkos/venv/bin/python"
+fi
+
+# ── 6. Ядро SparkOS ─────────────────────────────────────────────────────────
+head2 "Ядро SparkOS (сервер)"
+HTML=""
+if HTML=$(curl -fs --max-time 3 --max-filesize 262144 http://127.0.0.1:7077/ 2>/dev/null) \
+   && grep -q '<title>SparkOS</title>' <<<"$HTML" \
+   && grep -q '<meta name="sparkos-session" content="[A-Za-z0-9_-]\{32,\}">' <<<"$HTML"; then
+  ok "сервер отвечает SparkOS HTML с session на 127.0.0.1:7077"
+else
+  bad "сервер не отвечает или возвращает не SparkOS UI"
+  info "журнал: /var/log/sparkos/server.log"
+  tail -n 5 /var/log/sparkos/server.log 2>/dev/null | sed 's/^/      /'
+fi
+unset HTML
+
+# ── 7. Итог ─────────────────────────────────────────────────────────────────
+line
+echo "  Если экран чёрный, а /dev/dri есть — перезагрузитесь и выберите"
+echo "  в меню «Безопасный режим». Если не грузится сам установщик —"
+echo "  «Режим без USB 3.0» или «Один процессор»."
+echo "  Журнал целиком:  journalctl -b -p err    (q — выход)"
+line
+echo

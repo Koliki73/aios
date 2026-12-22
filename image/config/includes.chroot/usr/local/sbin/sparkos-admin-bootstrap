@@ -1,0 +1,99 @@
+#!/usr/bin/python3
+"""Initialise the separate SparkOS admin credential (run locally as root).
+
+No default password is installed.  The generated raw token is printed once;
+only a salted PBKDF2-HMAC-SHA256 verifier is persisted.  Re-running refuses to
+overwrite an existing credential.  Rotation requires the old admin token and
+goes through sparkos-admin-helper action admin.rotate.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import sys
+import tempfile
+
+ROOT = Path("/etc/sparkos")
+TARGET = ROOT / "admin-credential.json"
+
+
+def safe_directory(path: Path) -> None:
+    for item in (path, *path.parents):
+        if item == Path("/"):
+            continue
+        try:
+            st = item.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) & 0o022:
+            raise SystemExit(f"Refusing unsafe root path: {item}")
+
+
+def require_local_root_tty() -> None:
+    """Require an already-root local console, not sudo/pkexec or an SSH pts."""
+    if os.geteuid() != 0:
+        raise SystemExit("Run once from an existing local root TTY, without sudo: "
+                         "/usr/local/sbin/sparkos-admin-bootstrap")
+    if any(key in os.environ for key in ("SUDO_UID", "SUDO_USER", "SUDO_COMMAND", "PKEXEC_UID")):
+        raise SystemExit("Refusing elevated environment; log in directly as root on a local TTY")
+    try:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise ValueError("stdin/stdout is redirected")
+        tty = os.ttyname(sys.stdin.fileno())
+        out_tty = os.ttyname(sys.stdout.fileno())
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"A local root TTY is required: {exc}") from exc
+    if (tty != out_tty
+            or not re.fullmatch(r"/dev/(?:tty[0-9]+|vc/[0-9]+|console)", tty)):
+        raise SystemExit(f"Refusing non-local or split TTY: {tty!r}/{out_tty!r}; use Ctrl+Alt+F2")
+
+
+def main() -> None:
+    require_local_root_tty()
+    if len(sys.argv) != 1:
+        raise SystemExit("No arguments are accepted; rotation requires the old admin token")
+    safe_directory(ROOT)
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    safe_directory(ROOT)
+    os.chmod(ROOT, 0o700)
+    if TARGET.exists() or TARGET.is_symlink():
+        raise SystemExit(f"Refusing to overwrite {TARGET}; use authenticated admin rotation")
+    token = secrets.token_urlsafe(32)
+    salt = os.urandom(16).hex()
+    rounds = 210_000
+    digest = hashlib.pbkdf2_hmac("sha256", token.encode(), bytes.fromhex(salt),
+                                 rounds, dklen=32).hex()
+    row = {"version": 1, "salt": salt, "sha256": digest, "rounds": rounds}
+    fd, tmp = tempfile.mkstemp(prefix=".admin-credential.", dir=ROOT)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(row, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(tmp, TARGET)  # fail rather than overwrite in a race
+        os.unlink(tmp)
+        dir_fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+    safe_directory(TARGET)
+    print("SparkOS admin token (shown once; store it offline):")
+    print(token)
+    print("Open SparkOS → Settings → Admin, paste the token, then lock it after use.")
+
+
+if __name__ == "__main__":
+    main()

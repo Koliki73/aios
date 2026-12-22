@@ -1,0 +1,15 @@
+# SparkOS · яркость экрана без root
+#
+# По умолчанию /sys/class/backlight/*/brightness принадлежит root:root и
+# доступен только на чтение. Это значит, что человеку пришлось бы запускать
+# изменение яркости через sudo — а пароля у пользователя spark нет вовсе
+# (он входит автоматически), значит sudo физически невозможен.
+#
+# Поэтому даём группе video право записи в датчик подсветки. video уже есть
+# у spark (см. useradd в sparkos-oobe) — вместе с доступом к /dev/dri.
+#
+# Это безопасно: испортить яркостью можно только яркость. Никаких других
+# файлов правило не открывает.
+
+ACTION=="add", SUBSYSTEM=="backlight", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness"
+ACTION=="add", SUBSYSTEM=="backlight", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness"

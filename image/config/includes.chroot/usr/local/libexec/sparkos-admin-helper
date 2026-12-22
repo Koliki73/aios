@@ -1,0 +1,450 @@
+#!/usr/bin/python3
+"""Single fixed SparkOS root dispatcher; not a shell or general file copier.
+
+The web process sends one JSON request on stdin.  Both web process and this
+helper verify the same root-owned credential.  Every action and argument is
+validated again here; web-side confirmation is never treated as root auth.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+CREDENTIAL = Path("/etc/sparkos/admin-credential.json")
+FILE_TRANSACTION = Path("/usr/local/libexec/sparkos-file-transaction")
+INSTALLER = Path("/usr/local/bin/sparkos-install")
+INSTALL_LOG = Path("/var/log/sparkos-install.log")
+INSTALL_DONE_MARKER = "__SPARKOS_INSTALL_DONE__"
+MAINTENANCE = Path("/usr/local/bin/sparkos-maintenance")
+MAX_INPUT = 2 * 1024 * 1024
+MAX_INSTALL_LOG = 16 * 1024 * 1024
+MAX_OUTPUT = 4 * 1024 * 1024
+ACK = "ERASE AND INSTALL SPARKOS"
+PACKAGES = {
+    "x11-xkb-utils", "tesseract-ocr", "tesseract-ocr-rus",
+    "poppler-utils", "ffmpeg", "git",
+}
+SERVICES = {"sparkos", "sparkos-session"}
+ACTIONS = {
+    "file.transaction", "system.poweroff", "system.reboot", "system.suspend",
+    "setup.reboot", "service.start", "service.stop", "service.restart",
+    "maintenance.run", "package.install",
+    "storage.mount", "storage.unmount", "installer.run", "admin.rotate",
+}
+
+
+def emit(value: dict, code: int = 0) -> None:
+    raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    sys.stdout.write(raw[:MAX_OUTPUT] + "\n")
+    sys.stdout.flush()
+    raise SystemExit(code)
+
+
+def fail(message: str, code: int = 1) -> None:
+    emit({"ok": False, "error": message}, code)
+
+
+def safe_root_path(path: Path, *, must_exist: bool = True) -> None:
+    for item in (path, *path.parents):
+        if item == Path("/"):
+            continue
+        try:
+            st = item.lstat()
+        except FileNotFoundError:
+            if not must_exist:
+                continue
+            fail(f"недоступный путь: {item}")
+        except OSError as exc:
+            fail(f"недоступный путь {item}: {exc}")
+        if stat.S_ISLNK(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) & 0o022:
+            fail(f"небезопасный root-owned путь: {item}")
+
+
+def credential_row() -> dict:
+    safe_root_path(CREDENTIAL)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(CREDENTIAL, flags)
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1
+                    or st.st_size > 16_384 or stat.S_IMODE(st.st_mode) & 0o022):
+                fail("небезопасный admin credential")
+            raw = os.read(fd, 16_385)
+        finally:
+            os.close(fd)
+        row = json.loads(raw.decode("utf-8"))
+    except SystemExit:
+        raise
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        fail(f"не удалось прочитать admin credential: {exc}")
+    if (not isinstance(row, dict) or row.get("version") != 1
+            or not re.fullmatch(r"[0-9a-f]{32}", str(row.get("salt", "")))
+            or not re.fullmatch(r"[0-9a-f]{64}", str(row.get("sha256", "")))
+            or type(row.get("rounds")) is not int
+            or not 100_000 <= row["rounds"] <= 1_000_000):
+        fail("некорректный admin credential")
+    return row
+
+
+def authenticate(token: object) -> None:
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{40,256}", token):
+        fail("неверный admin token", 3)
+    row = credential_row()
+    digest = hashlib.pbkdf2_hmac("sha256", token.encode(), bytes.fromhex(row["salt"]),
+                                 row["rounds"], dklen=32).hex()
+    if not hmac.compare_digest(digest, row["sha256"]):
+        fail("неверный admin token", 3)
+
+
+def run_fixed(argv: list[str], timeout: float = 120.0, input_bytes: bytes | None = None) -> dict:
+    try:
+        proc = subprocess.run(
+            argv, input=input_bytes, capture_output=True, timeout=timeout,
+            env={"LC_ALL": "C.UTF-8", "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        fail(f"фиксированная команда не выполнена: {exc}")
+    stdout = (proc.stdout or b"")[:MAX_OUTPUT]
+    stderr = (proc.stderr or b"")[-12_000:].decode("utf-8", "replace")
+    return {"ok": proc.returncode == 0, "returncode": proc.returncode,
+            "stdout": stdout.decode("utf-8", "replace")[-12_000:], "stderr": stderr}
+
+
+def finish_run(result: dict) -> None:
+    emit(result, 0 if result.get("ok") else int(result.get("returncode") or 1))
+
+
+def rotate(payload: dict) -> None:
+    token = payload.get("new_token")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{40,256}", token):
+        fail("некорректный новый admin token")
+    old = credential_row()
+    salt = os.urandom(16).hex()
+    rounds = 210_000
+    digest = hashlib.pbkdf2_hmac("sha256", token.encode(), bytes.fromhex(salt),
+                                 rounds, dklen=32).hex()
+    row = {"version": 1, "salt": salt, "sha256": digest, "rounds": rounds,
+           "updated": int(time.time()),
+           "previous_digest_sha256": hashlib.sha256(old["sha256"].encode()).hexdigest()}
+    safe_root_path(CREDENTIAL.parent)
+    fd, tmp = tempfile.mkstemp(prefix=".admin-credential.", dir=CREDENTIAL.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(row, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, CREDENTIAL)
+        safe_root_path(CREDENTIAL)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+    emit({"ok": True, "rotated": True})
+
+
+def file_transaction(payload: dict) -> None:
+    safe_root_path(FILE_TRANSACTION)
+    if not os.access(FILE_TRANSACTION, os.X_OK):
+        fail("file-transaction helper не исполняемый")
+    # The nested helper retains its own fixed roots, expected-SHA and backups.
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > MAX_INPUT:
+        fail("слишком большая файловая транзакция")
+    result = run_fixed([str(FILE_TRANSACTION)], 90, raw)
+    try:
+        nested = json.loads(result.get("stdout", ""))
+        if not isinstance(nested, dict) or not isinstance(nested.get("ok"), bool):
+            raise ValueError
+    except (json.JSONDecodeError, ValueError):
+        fail("file-transaction вернул некорректный ответ: " + result.get("stderr", "")[:500])
+    nested["returncode"] = result["returncode"]
+    emit(nested, 0 if nested["ok"] else 1)
+
+
+def validated_partition(raw: object) -> str:
+    if not isinstance(raw, str) or not re.fullmatch(
+            r"/dev/(sd[a-z][0-9]+|mmcblk[0-9]+p[0-9]+|nvme[0-9]+n[0-9]+p[0-9]+)", raw):
+        fail("разрешён только конкретный раздел данных")
+    try:
+        st = Path(raw).stat()
+        if not stat.S_ISBLK(st.st_mode):
+            fail("цель не является блочным устройством")
+        inventory = run_fixed(["/usr/bin/lsblk", "-J", "-b", "-o",
+                               "PATH,TYPE,RM,TRAN,MOUNTPOINTS", raw], 15)
+        rows = json.loads(inventory.get("stdout", "")).get("blockdevices", [])
+        row = rows[0]
+        if row.get("path") != raw or row.get("type") != "part":
+            fail("устройство изменилось или не является разделом")
+        if row.get("rm") not in (True, 1, "1") and str(row.get("tran", "")).lower() != "usb":
+            fail("helper разрешает монтирование только съёмных/USB-разделов")
+    except SystemExit:
+        raise
+    except (OSError, ValueError, KeyError, IndexError, json.JSONDecodeError) as exc:
+        fail(f"не удалось безопасно проверить раздел: {exc}")
+    return raw
+
+
+def storage(payload: dict, mount: bool) -> None:
+    dev = validated_partition(payload.get("device"))
+    # Run udisksctl as the desktop user so policy and mount ownership stay intact.
+    argv = ["/usr/sbin/runuser", "-u", "spark", "--", "/usr/bin/udisksctl",
+            "mount" if mount else "unmount", "-b", dev]
+    finish_run(run_fixed(argv, 60))
+
+
+def disk_inventory(dev: str) -> dict:
+    result = run_fixed(["/usr/bin/lsblk", "-J", "-b", "-d", "-o",
+                        "PATH,NAME,SIZE,MODEL,RM,TYPE,MOUNTPOINTS", dev], 15)
+    try:
+        rows = json.loads(result.get("stdout", ""))["blockdevices"]
+        row = rows[0]
+        if row.get("path") != dev or row.get("type") != "disk":
+            raise ValueError("устройство не является целым диском")
+        return row
+    except (ValueError, KeyError, IndexError, json.JSONDecodeError) as exc:
+        fail(f"не удалось повторно проверить диск: {exc}")
+
+
+def canonical_block(raw: object) -> str:
+    """Resolve aliases and require an existing block device below /dev."""
+    if not isinstance(raw, str) or not raw.startswith("/dev/") or "\x00" in raw:
+        fail("ожидается canonical source блочного устройства в /dev")
+    try:
+        resolved = os.path.realpath(raw)
+        if not resolved.startswith("/dev/") or resolved == "/dev/":
+            raise ValueError("устройство находится вне /dev")
+        if not stat.S_ISBLK(os.stat(resolved).st_mode):
+            raise ValueError("source не является блочным устройством")
+    except (OSError, RuntimeError, ValueError) as exc:
+        fail(f"не удалось canonicalize блочное устройство: {exc}")
+    return resolved
+
+
+def backing_disks(raw: object) -> set[str]:
+    """Return every whole disk backing a disk/partition/mapper via lsblk -s."""
+    dev = canonical_block(raw)
+    result = run_fixed(["/usr/bin/lsblk", "-s", "-J", "-b", "-o",
+                        "PATH,NAME,TYPE", dev], 15)
+    if not result.get("ok"):
+        fail("lsblk --inverse не смог проверить backing disks")
+    disks: set[str] = set()
+    try:
+        rows = json.loads(result.get("stdout", ""))["blockdevices"]
+        if not rows or not isinstance(rows[0], dict):
+            raise ValueError("некорректный lsblk row")
+        if canonical_block(rows[0].get("path")) != dev:
+            raise ValueError("lsblk вернул другое устройство")
+        def walk(node: dict) -> None:
+            path = canonical_block(node.get("path"))
+            if node.get("type") == "disk":
+                disks.add(path)
+            for child in node.get("children", []) or []:
+                if not isinstance(child, dict):
+                    raise ValueError("некорректный lsblk child")
+                walk(child)
+        walk(rows[0])
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        fail(f"не удалось определить backing disks: {exc}")
+    if not disks:
+        fail("у источника нет идентифицированного whole disk; установка запрещена")
+    return disks
+
+
+def live_disks() -> set[str]:
+    result = run_fixed(["/usr/bin/findmnt", "-J", "-o", "SOURCE,TARGET"], 15)
+    if not result.get("ok"):
+        fail("findmnt не смог проверить live-носитель; установка запрещена")
+    live: set[str] = set()
+    try:
+        def walk(node: dict) -> None:
+            if not isinstance(node, dict):
+                raise ValueError("некорректный findmnt node")
+            target = str(node.get("target", ""))
+            source = str(node.get("source", ""))
+            if (target in {"/lib/live/mount/medium", "/run/live/medium"}
+                    or target.startswith(("/run/live/", "/lib/live/"))):
+                live.update(backing_disks(source))
+            for child in node.get("children", []) or []:
+                walk(child)
+        tree = json.loads(result.get("stdout", ""))
+        for fs in tree.get("filesystems", []):
+            walk(fs)
+    except (AttributeError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        fail(f"не удалось определить live-диск; установка запрещена: {exc}")
+    return live
+
+
+def root_disks(live: set[str]) -> set[str]:
+    """Protect installed root; recognize pseudo-root only on proven live media."""
+    result = run_fixed(["/usr/bin/findmnt", "-J", "-o",
+                        "SOURCE,FSTYPE,TARGET", "/"], 10)
+    if not result.get("ok"):
+        fail("findmnt не смог проверить корневую систему")
+    try:
+        rows = json.loads(result.get("stdout", ""))["filesystems"]
+        row = rows[0]
+        if not isinstance(row, dict):
+            raise ValueError("некорректный findmnt root row")
+        if row.get("target") != "/":
+            raise ValueError("findmnt вернул не корневую ФС")
+        source = row.get("source")
+        if isinstance(source, str) and source.startswith("/dev/"):
+            return backing_disks(source)
+        # Debian live commonly has overlay/rootfs rather than a block source.
+        # This exception is valid only after live_disks proved the boot medium.
+        if live and row.get("fstype") in {"overlay", "tmpfs", "ramfs", "rootfs"}:
+            return set()
+        raise ValueError("неизвестный non-block root source")
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        fail(f"не удалось определить root disk: {exc}")
+
+
+def installer_run(payload: dict) -> None:
+    if set(payload) != {"device", "ack", "expected"}:
+        fail("нужны только device, ack и expected")
+    if not isinstance(payload.get("ack"), str) or payload.get("ack") != ACK:
+        fail("нужно точное текстовое подтверждение удаления")
+    dev = payload.get("device")
+    if not isinstance(dev, str) or not re.fullmatch(
+            r"/dev/(sd[a-z]|mmcblk[0-9]+|nvme[0-9]+n[0-9]+)", dev):
+        fail("некорректный диск установки")
+    expected = payload.get("expected")
+    if not isinstance(expected, dict) or set(expected) != {"size_bytes", "model"}:
+        fail("нужны только ожидаемые size_bytes и model")
+    expected_size = expected.get("size_bytes")
+    expected_model = expected.get("model")
+    if (type(expected_size) is not int or expected_size <= 0
+            or not isinstance(expected_model, str) or len(expected_model) > 256
+            or any(ord(char) < 32 or ord(char) == 127 for char in expected_model)):
+        fail("некорректная ожидаемая identity диска")
+    dev = canonical_block(dev)
+    row = disk_inventory(dev)
+    try:
+        actual_size = int(row.get("size"))  # lsblk -b already reports bytes.
+    except (TypeError, ValueError):
+        fail("lsblk вернул некорректный размер")
+    model = str(row.get("model") or "").strip()
+    if (expected_size != actual_size or expected_model != model
+            or actual_size < 4 * 1024**3):
+        fail("диск изменился или не совпадает с подтверждённым")
+    live = live_disks()
+    if dev in live:
+        fail("нельзя стирать live-диск")
+    if dev in root_disks(live):
+        fail("нельзя стирать диск текущей корневой системы")
+    safe_root_path(INSTALLER)
+    result = run_fixed([str(INSTALLER), "--yes", "--disk", dev, "--ack", ACK], 3600)
+    finish_run(result)
+
+
+def _install_done() -> bool:
+    """Trust only the current root-owned installer log and its final marker."""
+    safe_root_path(INSTALL_LOG)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(INSTALL_LOG, flags)
+    except OSError as exc:
+        fail(f"журнал установки недоступен: {exc}")
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1
+                or stat.S_IMODE(st.st_mode) & 0o022 or st.st_size > MAX_INSTALL_LOG):
+            fail("небезопасный или слишком большой журнал установки")
+        chunks = []
+        total = 0
+        while total <= MAX_INSTALL_LOG:
+            chunk = os.read(fd, min(1024 * 1024, MAX_INSTALL_LOG + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_INSTALL_LOG:
+            fail("журнал установки слишком большой")
+    finally:
+        os.close(fd)
+    lines = b"".join(chunks).decode("utf-8", "replace").splitlines()
+    # The fixed installer truncates this log on every attempt and emits the
+    # marker last, only after sync, unmount and writeback checks.  User-writable
+    # log copies and an earlier marker followed by an error are not proof.
+    return bool(lines) and lines[-1] == INSTALL_DONE_MARKER
+
+
+def setup_reboot(payload: dict) -> None:
+    if not isinstance(payload, dict) or payload:
+        fail("для setup.reboot нужен только пустой payload {}")
+    if not _install_done():
+        fail("установка не подтверждена финальным done-marker; reboot запрещён")
+    # Never use reboot -f as a fallback: it bypasses clean service shutdown.
+    for target in ("/", "/boot/efi"):
+        result = run_fixed(["/usr/bin/sync", "-f", target], 120)
+        if not result["ok"]:
+            finish_run(result)
+    for target in ("/run/live/medium", "/lib/live/mount/medium"):
+        if Path(target).is_mount():
+            run_fixed(["/usr/bin/umount", "-l", target], 15)
+    finish_run(run_fixed(["/usr/bin/systemctl", "reboot"], 30))
+
+
+def main() -> None:
+    raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+    if len(raw) > MAX_INPUT:
+        fail("слишком большой запрос")
+    try:
+        request = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        fail("некорректный JSON")
+    if not isinstance(request, dict) or request.get("version") != 1:
+        fail("некорректная версия запроса")
+    action = request.get("action")
+    payload = request.get("payload")
+    if action not in ACTIONS or not isinstance(payload, dict):
+        fail("действие или payload не разрешены")
+    authenticate(request.get("admin_token"))
+    if os.geteuid() != 0:
+        fail("helper должен запускаться от root")
+    if action == "admin.rotate":
+        rotate(payload)
+    elif action == "file.transaction":
+        file_transaction(payload)
+    elif action == "storage.mount":
+        storage(payload, True)
+    elif action == "storage.unmount":
+        storage(payload, False)
+    elif action == "installer.run":
+        installer_run(payload)
+    elif action == "setup.reboot":
+        setup_reboot(payload)
+    elif action == "maintenance.run":
+        safe_root_path(MAINTENANCE)
+        finish_run(run_fixed([str(MAINTENANCE)], 600))
+    elif action == "package.install":
+        package = payload.get("package")
+        if package not in PACKAGES:
+            fail("пакет вне фиксированного allowlist")
+        finish_run(run_fixed(["/usr/bin/apt-get", "install", "-y", "--no-install-recommends", package], 600))
+    elif action in {"service.start", "service.stop", "service.restart"}:
+        service = payload.get("service")
+        if service not in SERVICES:
+            fail("сервис не разрешён")
+        verb = action.split(".", 1)[1]
+        finish_run(run_fixed(["/usr/bin/systemctl", verb, service + ".service"], 120))
+    elif action in {"system.poweroff", "system.reboot", "system.suspend"}:
+        verb = action.split(".", 1)[1]
+        finish_run(run_fixed(["/usr/bin/systemctl", verb], 30))
+
+
+if __name__ == "__main__":
+    main()

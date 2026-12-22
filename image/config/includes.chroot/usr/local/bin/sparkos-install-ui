@@ -1,0 +1,15 @@
+#!/bin/bash
+# ══════════════════════════════════════════════════════════════════════════════
+#  Deprecated compatibility entrypoint: direct terminal installation is removed.
+#  The authenticated web wizard is the only supported installation frontier.
+# ══════════════════════════════════════════════════════════════════════════════
+set -u
+
+cat >&2 <<'EOF'
+SparkOS: прямой терминальный установщик отключён.
+Загрузите live USB, дождитесь интерфейса и откройте http://127.0.0.1:7077/setup.
+Установка требует отдельный admin token, повторную проверку identity диска
+и точное подтверждение ERASE AND INSTALL SPARKOS в веб-мастере.
+Эта команда не запускает installer, разметку диска или reboot.
+EOF
+exit 1

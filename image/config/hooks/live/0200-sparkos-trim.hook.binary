@@ -1,0 +1,89 @@
+#!/bin/sh
+# ── Убираем из готового ISO то, что SparkOS не использует ────────────────
+# ЗАЧЕМ ЭТОТ ФАЙЛ (13.12.2026).
+# ISO весил 1,57 ГБ. Разобрали по частям:
+#   · /live/filesystem.squashfs — 1,10 ГБ — это сама система, её не трогаем;
+#   · /pool + /pool-udeb + /install + /dists — 375 МБ — установщик Debian
+#     (debian-installer) и пакеты для него;
+#   · /var/lib/apt/lists внутри squashfs — 37 файлов индексов apt.
+#
+# SparkOS ставится СВОИМ authenticated web installer: меню грузит обычный
+# /live/vmlinuz без sparkos.install; sparkos-session сам выбирает /setup по
+# факту live-носителя. Ни одна запись меню не ссылается на /install или /pool —
+# установщик Debian в образе мёртвый груз. Терминальный sparkos-install-ui
+# является fail-closed compatibility stub и не вызывает root-only installer.
+#
+# ГДЕ ЭТО РАБОТАЕТ. binary_hooks вызывается ПОСЛЕ binary_rootfs (squashfs уже
+# упакован) и ДО binary_iso (ISO ещё не собран). Поэтому правки здесь попадают
+# прямо в готовый образ. В chroot-хуке так нельзя: live-build раскладывает
+# apt-списки и pool заново уже после хуков.
+# БЕЗ set -e: крючок убирает необязательное, и падать из-за `du` на
+# несуществующем каталоге он не должен. Все важные проверки — в конце,
+# явными `if` с внятным текстом.
+set -u
+
+# ── ГДЕ МЫ НАХОДИМСЯ. ЭТО ГЛАВНАЯ ГРАБЛЯ ЭТОГО ФАЙЛА ─────────────────────
+# live-build запускает .hook.binary НЕ из корня сборки, а так:
+#
+#     cd binary
+#     ../config/hooks/live/0200-sparkos-trim.hook.binary
+#
+# То есть текущий каталог уже «binary», и путь «binary/live/...» ведёт в
+# «binary/binary/live/...» — в никуда. Первая версия этого хука писала
+# проверки от корня и падала на GitHub с «после уборки пропало:
+# binary/live/filesystem.squashfs», хотя файл был на месте.
+# В песочнице ошибка не всплыла, потому что я запускал хук руками из корня.
+#
+# Теперь определяем каталог по факту: если рядом с нами есть live/ — мы уже
+# внутри binary; иначе мы в корне сборки.
+if [ -d live ]; then
+  B=.
+elif [ -d binary/live ]; then
+  B=binary
+else
+  echo "SparkOS: ОШИБКА — не найден каталог binary/live (запущено из $(pwd))" >&2
+  exit 1
+fi
+echo "SparkOS: уборка в ${B}/ (запущено из $(pwd))"
+
+# 1. debian-installer: ядро, initrd, udeb-пакеты и индекс для них.
+for d in install pool pool-udeb dists; do
+  if [ -d "$B/$d" ]; then
+    SIZE=$(du -sm "$B/$d" 2>/dev/null | cut -f1 || true)
+    rm -rf "$B/$d"
+    echo "SparkOS: убран /$d (${SIZE:-0} МБ) — установщик Debian не используется"
+  fi
+done
+
+# 2. Следы debian-installer в меню загрузки, если файлы остались.
+rm -f "$B"/isolinux/install.cfg "$B"/isolinux/gtk.cfg \
+      "$B"/isolinux/adtxt.cfg "$B"/boot/grub/install.cfg 2>/dev/null || true
+
+# 3. apt-индексы внутри squashfs так не убрать (squashfs уже упакован), но
+#    их убирает --apt-indices false в auto/config. Здесь только проверяем,
+#    что опция не потерялась: если списки есть — предупреждаем, но не падаем.
+if [ -f "$B/live/filesystem.squashfs" ]; then
+  N=$(unsquashfs -l "$B/live/filesystem.squashfs" 2>/dev/null \
+      | grep -c "var/lib/apt/lists/.*_" || true)
+  if [ "${N:-0}" -gt 0 ]; then
+    echo "SparkOS: ПРЕДУПРЕЖДЕНИЕ — в образе остались $N файлов apt-индексов" >&2
+    echo "SparkOS:   проверьте --apt-indices false в auto/config" >&2
+  else
+    echo "SparkOS: apt-индексов в образе нет ✓"
+  fi
+fi
+
+# 4. Контроль: squashfs и загрузчик на месте. Если нет — падаем здесь,
+#    со списком того, что есть (чтобы не гадать, куда смотреть).
+MISSING=""
+for f in live/filesystem.squashfs live/vmlinuz live/initrd.img; do
+  [ -f "$B/$f" ] || MISSING="$MISSING $B/$f"
+done
+if [ -n "$MISSING" ]; then
+  echo "SparkOS: ОШИБКА — после уборки пропало:$MISSING" >&2
+  echo "SparkOS: что есть в $B/live:" >&2
+  ls -la "$B/live/" >&2 || true
+  exit 1
+fi
+
+echo "SparkOS: образ урезан, система и загрузчик на месте"

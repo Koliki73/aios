@@ -1,0 +1,330 @@
+#!/bin/bash
+# Этап сборки образа: кладём код SparkOS в /opt/sparkos и делаем его
+# системным приложением дистрибутива.
+#
+# ВАЖНО: этот хук исполняется внутри chroot СБОРОЧНОЙ МАШИНЫ. Интернета там
+# может не быть вовсе. Поэтому Python-зависимости ставятся НЕ из сети, а из
+# колёс (wheels), которые сборка кладёт в /sparkos-wheels. Для веб-сервера
+# и image runtime колёса обязательны: build.sh останавливается до live-build,
+# если их не удалось скачать. Модели/веса в этот набор не входят.
+set -e
+SRC=/sparkos-src            # build.sh копирует сюда проект
+WHEELS=/sparkos-wheels      # build.sh копирует сюда python-колёса
+# Движок с видеокартой лежит отдельно и под ПРАВИЛЬНЫМ именем. Колесо с сайта
+# llama-cpp-python называется …-0.3.38-vulkan-py3-none-….whl, и pip такое имя
+# отвергает: «Invalid build number: vulkan» (в версии допустимы только цифры
+# и буквы). Короткое имя «sparkos-vulkan-llama.whl» pip тоже отверг:
+# «Invalid wheel filename (wrong number of parts)» — ему нужны все пять частей.
+# Рабочий вариант — локальная метка версии 0.3.38+vulkan (проверено 12.12.2026).
+#
+# 13.12.2026: колесо лежит В ОДНОМ месте — /opt/sparkos/vulkan. Раньше было
+# две копии (ещё /sparkos-vulkan для установки), то есть 126 МБ впустую в
+# образе. Теперь ставим прямо оттуда, откуда же берёт «Починить»:
+# одна копия служит и установщику, и кнопке.
+VULKAN_WHEEL=/opt/sparkos/vulkan/llama_cpp_python-0.3.38+vulkan-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+DST=/opt/sparkos
+
+if [ -d "$SRC" ]; then
+  mkdir -p "$DST"
+  cp -r "$SRC/sparkos" "$SRC/web" "$SRC/sparkos_launch.py" "$DST"/
+  cp "$SRC/image-runtime.txt" "$DST/image-runtime.txt" 2>/dev/null || true
+  chown -R root:root "$DST"
+fi
+
+# ── Python-окружение ───────────────────────────────────────────────────────
+# Без сети: --no-index + локальные колёса. Ничего не компилируем.
+if [ -d "$DST/sparkos" ]; then
+  python3 -m venv "$DST/venv" 2>/dev/null || true
+  # колёса кладём ТУДА ЖЕ, где их ищет sparkos-oobe при первой загрузке
+  # (/opt/sparkos/wheels). Иначе даже с колёсами в образе oobe пойдёт в сеть.
+  if [ -d "$WHEELS" ] && ls "$WHEELS"/*.whl >/dev/null 2>&1; then
+    rm -rf "$DST/wheels"
+    cp -r "$WHEELS" "$DST/wheels"
+    echo "SparkOS: колёса для первой загрузки: $(ls "$DST/wheels"/*.whl | wc -l) файлов"
+  fi
+  if [ -x "$DST/venv/bin/pip" ]; then
+    "$DST/venv/bin/pip" -q install --upgrade pip >/dev/null 2>&1 || true
+    if [ -d "$WHEELS" ] && ls "$WHEELS"/*.whl >/dev/null 2>&1; then
+      echo "SparkOS: ставлю python-зависимости из локальных колёс"
+      "$DST/venv/bin/pip" -q install --no-index --find-links "$WHEELS" \
+        fastapi uvicorn websockets python-multipart requests pypdf \
+        torch diffusers transformers accelerate safetensors Pillow \
+        || { echo "SparkOS: ОШИБКА — обязательные Python-зависимости не встали"; exit 1; }
+    else
+      echo "SparkOS: ПРЕДУПРЕЖДЕНИЕ — нет локальных колёс, дотянем при загрузке"
+    fi
+    # ── ПРОВЕРКА ФАКТОМ: ВЕБ-СТЕК СОБРАЛСЯ? ────────────────────────────────
+    # 13.12.2026 выяснилось, что «колёса не встали» звучало безобидно, а на
+    # деле означало: нет fastapi → не поднимается сервер → НЕТ ИНТЕРФЕЙСА.
+    # Причина была конкретной: pydantic_core не попал в комплект (крупный
+    # файл), а без него pip отказывается ставить и pydantic, и fastapi —
+    # падает вся пачка. Теперь проверяем импортом, а не по коду возврата.
+    if "$DST/venv/bin/python" -c "import fastapi, uvicorn, websockets" 2>/dev/null; then
+      echo "SparkOS: веб-сервер на месте (fastapi, uvicorn, websockets)"
+    else
+      echo "SparkOS: ОШИБКА — веб-сервер НЕ собран, интерфейс не запустится!"
+      exit 1
+    fi
+    if "$DST/venv/bin/python" -c "import torch, diffusers, transformers, accelerate, safetensors, PIL" 2>/dev/null; then
+      echo "SparkOS: image runtime на месте (torch, diffusers, transformers, accelerate, safetensors, Pillow)"
+    else
+      echo "SparkOS: ОШИБКА — локальный image runtime не импортируется"
+      exit 1
+    fi
+  fi
+  # ── ДВИЖОК МОДЕЛЕЙ ──────────────────────────────────────────────────────
+  # Без движка система не ответит ни на один вопрос, а первый запуск может не
+  # суметь его поставить (нет сети/компилятора). Молча собирать образ без него
+  # нельзя — именно так владелец дважды получил «нет движка моделей».
+  #
+  # Порядок важен (проверено chroot'ом 12.12.2026):
+  #   1) сначала обычное колесо ВМЕСТЕ с зависимостями (numpy, jinja2,
+  #      diskcache, typing_extensions). Без них import llama_cpp падает;
+  #   2) потом поверх — Vulkan-колесо с --force-reinstall --no-deps.
+  # Если поставить Vulkan первым, проверка импорта упадёт (нет numpy), и ветка
+  # «поставлю обычный» затрёт Vulkan обратно на CPU.
+  if [ -x "$DST/venv/bin/pip" ] && [ -d "$WHEELS" ] && ls "$WHEELS"/*.whl >/dev/null 2>&1; then
+    "$DST/venv/bin/pip" -q install --no-index --find-links "$WHEELS" llama-cpp-python \
+      || echo "SparkOS: ПРЕДУПРЕЖДЕНИЕ — движок моделей не встал из колёс"
+    if [ -f "$VULKAN_WHEEL" ]; then
+      echo "SparkOS: ставлю движок с видеокартой (Vulkan): $(du -m "$VULKAN_WHEEL" | cut -f1) МБ"
+      # --force-reinstall ОБЯЗАТЕЛЕН: внутри колеса та же версия 0.3.38, и без
+      # этого флага pip говорит «already installed with the same version» и
+      # НИЧЕГО не делает — Vulkan молча не ставится.
+      "$DST/venv/bin/pip" -q install --no-deps --force-reinstall "$VULKAN_WHEEL" 2>&1 | tail -2 \
+        || echo "SparkOS: ПРЕДУПРЕЖДЕНИЕ — Vulkan-движок не встал, остаётся обычный"
+    else
+      echo "SparkOS: Vulkan-колеса нет — движок будет считать только на процессоре"
+    fi
+    # Проверка ФАКТОМ, а не по коду возврата: pip умеет «успешно» ничего не
+    # поставить, а колесо с Vulkan грузит libvulkan.so.1 — если пакета
+    # libvulkan1 в системе нет, импорт падает с «cannot open shared object
+    # file». Тогда честно возвращаемся на CPU-колесо, чтобы чат работал.
+    if ! "$DST/venv/bin/python" -c "import llama_cpp" 2>/dev/null; then
+      echo "SparkOS: ВНИМАНИЕ — движок с Vulkan не загрузился, ставлю обычный"
+      "$DST/venv/bin/pip" -q install --no-index --find-links "$WHEELS" --force-reinstall --no-deps \
+        llama-cpp-python \
+        || echo "SparkOS: ПРЕДУПРЕЖДЕНИЕ — не удалось вернуть обычный движок"
+    fi
+    if "$DST/venv/bin/python" -c "import llama_cpp" 2>/dev/null; then
+      VK="без видеокарты (CPU)"
+      ls "$DST"/venv/lib/python3*/site-packages/llama_cpp/lib/libggml-vulkan.so >/dev/null 2>&1 \
+        && VK="с видеокартой (Vulkan)"
+      echo "SparkOS: движок моделей на месте — $VK, версия $("$DST/venv/bin/python" -c 'import llama_cpp;print(llama_cpp.__version__)' 2>/dev/null)"
+    else
+      echo "SparkOS: ВНИМАНИЕ — движок моделей НЕ импортируется, чат не ответит"
+    fi
+  fi
+fi
+
+# ── Живой пользователь ─────────────────────────────────────────────────────
+# spark создаём ЗДЕСЬ, на сборке, а не только в oobe при первой загрузке.
+# Причина: getty@tty1 стартует параллельно с sparkos-setup.service, и если
+# пользователя ещё нет, agetty --autologin spark мгновенно завершается.
+# Restart=always упирается в лимит systemd (5 запусков за 10 с), юнит
+# останавливается навсегда — на экране чёрный фон с «Stopped getty@tty1».
+# Именно это и наблюдалось в QEMU. С готовым пользователем гонки нет.
+# группа tty обязательна: без неё spark не может писать в /dev/tty1 —
+# сессия не показывает ни «настраивается», ни причину сбоя, а xinit не
+# получает управление терминалом. Диагностика в chroot: Permission denied.
+if ! id -u spark >/dev/null 2>&1; then
+  useradd -m -u 1000 -G video,audio,input,render,netdev,tty -s /bin/bash spark \
+    || useradd -m -G video,audio,input,render,netdev,tty -s /bin/bash spark
+  # пароль не нужен: вход только автологином с tty1
+  passwd -d spark >/dev/null 2>&1 || true
+fi
+# добить группу tty, если пользователь уже был (например, из прошлой сборки)
+usermod -aG tty spark 2>/dev/null || true
+
+# профиль из /etc/skel копирует useradd -m; если скелет обновлялся позже,
+# досыпаем недостающее (exec сессии живёт именно здесь)
+if [ ! -s /home/spark/.profile ] && [ -s /etc/skel/.profile ]; then
+  cp /etc/skel/.profile /home/spark/.profile
+  chown spark:spark /home/spark/.profile
+fi
+mkdir -p /home/spark
+chown spark:spark /home/spark
+
+# Все runtime scripts обязаны быть root-owned и исполняемыми даже если
+# ZIP/Windows потерял mode bits. Не используем chmod ... || true: отсутствие
+# любого файла или неудачная смена режима останавливает сборку.
+for f in /usr/local/bin/sparkos-backup \
+         /usr/local/bin/sparkos-doctor \
+         /usr/local/bin/sparkos-install \
+         /usr/local/bin/sparkos-install-ui \
+         /usr/local/bin/sparkos-kiosk-chromium \
+         /usr/local/bin/sparkos-maintenance \
+         /usr/local/bin/sparkos-model-fetch \
+         /usr/local/bin/sparkos-oobe \
+         /usr/local/bin/sparkos-session \
+         /usr/local/bin/sparkos-usb-recover \
+         /usr/local/lib/sparkos-blankcheck.py \
+         /usr/local/libexec/sparkos-admin-helper \
+         /usr/local/libexec/sparkos-file-transaction \
+         /usr/local/sbin/sparkos-admin-bootstrap; do
+  if [ ! -f "$f" ]; then
+    echo "SparkOS: ОШИБКА — нет критичного файла $f" >&2
+    exit 1
+  fi
+  chown root:root "$f"
+  chmod 0755 "$f"
+done
+
+# ── модель качается при КАЖДОЙ загрузке, пока её нет ────────────────────────
+# Раньше единственной попыткой был oobe, а он выполняется один раз за всю
+# жизнь системы. Не было сети в тот момент — модель не появится никогда.
+systemctl enable sparkos-model.service >/dev/null 2>&1 \
+  || echo "SparkOS: ВНИМАНИЕ — не удалось включить sparkos-model.service" >&2
+
+# ── обслуживание системы: первый старт + ежедневная проверка ────────────────
+# Подстраивается под железо (swappiness, чистка диска, профиль ЦП/ОЗУ),
+# следит, чтобы не кончалось место под модель, и проверяет целостность.
+systemctl enable sparkos-maintenance.service >/dev/null 2>&1 \
+  || echo "SparkOS: ВНИМАНИЕ — не удалось включить sparkos-maintenance.service"
+systemctl enable sparkos-maintenance.timer >/dev/null 2>&1 \
+  || echo "SparkOS: ВНИМАНИЕ — не удалось включить sparkos-maintenance.timer"
+
+# ── sudo: только фиксированный admin helper ─────────────────────────────────
+# Веб-процесс использует sudo только для helper без argv; installer никогда
+# не повышает права сам. sudo прочитает 010-sparkos ТОЛЬКО если у файла владелец
+# root:root и режим не шире 0440 — иначе молча пропустит, и установка снова
+# упадёт с кодом 1. Поэтому права выставляем явно здесь, а не надеемся на
+# то, что их сохранил zip/rsync.
+if [ ! -f /etc/sudoers.d/010-sparkos ]; then
+  echo "SparkOS: ОШИБКА — нет /etc/sudoers.d/010-sparkos для fixed helper" >&2
+  exit 1
+fi
+chown root:root /etc/sudoers.d/010-sparkos
+chmod 0440 /etc/sudoers.d/010-sparkos
+chmod 0750 /etc/sudoers.d 2>/dev/null || true
+if ! command -v visudo >/dev/null 2>&1; then
+  echo "SparkOS: ОШИБКА — visudo отсутствует; narrow sudoers не проверен" >&2
+  exit 1
+fi
+if ! visudo -c -f /etc/sudoers.d/010-sparkos >/dev/null 2>&1; then
+  echo "SparkOS: ОШИБКА — /etc/sudoers.d/010-sparkos не прошёл visudo" >&2
+  exit 1
+fi
+# include sudoers.d должен быть в /etc/sudoers, иначе файл не читается
+if ! grep -qE '^[[:space:]]*[@#]includedir[[:space:]]+/etc/sudoers.d' /etc/sudoers 2>/dev/null; then
+  echo '#includedir /etc/sudoers.d' >> /etc/sudoers
+fi
+echo "SparkOS: narrow sudoers для fixed admin helper настроен"
+
+# Installer остаётся root-only и доступен веб-процессу только через helper.
+# Синтаксическая ошибка или отсутствующий файл останавливают сборку.
+for f in /usr/local/bin/sparkos-install /usr/local/bin/sparkos-install-ui; do
+  if [ ! -f "$f" ] || ! bash -n "$f" 2>/dev/null; then
+    echo "SparkOS: ОШИБКА — $f отсутствует или не разбирается bash" >&2
+    exit 1
+  fi
+done
+# ── Вход = интерфейс: /etc/profile должен читать ~/.profile ────────────────
+# В базовом образе live-build /etc/profile обрезан: в нём есть PATH и PS1,
+# но НЕТ штатного блока, который подхватывает ~/.profile. Из-за этого
+# /home/spark/.profile не исполнялся никогда, сессия не запускалась, а X
+# поднимала системная обёртка /etc/X11/xinit/xinitrc → человек видел окно
+# «Xsession: unable to start X session — no /home/spark/.xsession file».
+# Именно эта ошибка и ловилась в QEMU на всех сборках подряд.
+# Дописываем блок идемпотентно.
+if ! grep -q 'SparkOS: читаем ~/.profile' /etc/profile 2>/dev/null; then
+  cat >> /etc/profile <<'PROFILE_TAIL'
+
+# SparkOS: читаем ~/.profile (в базовом образе этого блока нет).
+# Без него ~/.profile не исполняется, и вход не запускает интерфейс.
+if [ -n "${BASH_VERSION:-}" ] && [ -f "$HOME/.bashrc" ]; then
+  . "$HOME/.bashrc"
+fi
+if [ -f "$HOME/.profile" ]; then
+  . "$HOME/.profile"
+fi
+PROFILE_TAIL
+fi
+
+systemctl enable sparkos-setup.service
+# Основной путь: сессия как сервис (не зависит от /etc/profile и .profile).
+systemctl enable sparkos-session.service
+# getty на tty1 больше не нужен — сессия сама владеет терминалом.
+# Оставляем его отключённым, чтобы не воевать за tty1.
+systemctl disable getty@tty1.service 2>/dev/null || true
+systemctl set-default multi-user.target
+
+# Первая загрузка: стартовый экран = интерфейс, без логин-промпта
+sed -i 's|^#\?Autologin.*||' /etc/systemd/system/getty@tty1.service.d/override.conf 2>/dev/null || true
+
+# Гасим лишние tty (оставляем аварийный Ctrl+Alt+F2)
+systemctl mask getty@tty3.service getty@tty4.service getty@tty5.service getty@tty6.service || true
+
+# проверка live-зависимостей: мастер установки должен стартовать с флешки,
+# а сессия — найти, чем показать окно (Xorg либо Weston) и чем рисовать шрифты
+for bin in python3 sgdisk mkfs.ext4 mkfs.vfat rsync grub-install blkid chromium xauth; do
+  if ! command -v "$bin" >/dev/null; then
+    echo "SparkOS: КРИТИЧНО — в образе нет $bin" >&2
+    exit 1
+  fi
+done
+
+for bin in Xorg startx; do
+  command -v "$bin" >/dev/null \
+    || echo "SparkOS: ПРЕДУПРЕЖДЕНИЕ — нет $bin, окно не откроется" >&2
+done
+command -v weston >/dev/null \
+  || echo "SparkOS: ПРЕДУПРЕЖДЕНИЕ — нет weston (резервный путь)" >&2
+
+for fw in /lib/firmware/amdgpu /lib/firmware/radeon /lib/firmware/i915; do
+  [ -d "$fw" ] || echo "SparkOS: ПРЕДУПРЕЖДЕНИЕ — нет прошивки $fw (возможен чёрный экран)" >&2
+done
+
+echo "SparkOS: зависимости live-мастера на месте"
+
+# ── Уборка образа: убираем то, что зря занимает 500+ МБ ────────────────────
+# Проверено на собранном образе 13.12.2026: внутри оставались две копии
+# Vulkan-колеса по 126 МБ, три копии libggml-vulkan по 43 МБ и списки apt
+# на 96 МБ. После установки они не нужны ни одному файлу системы.
+echo "SparkOS: уборка лишнего из образа"
+
+# 1. Исходное колесо Vulkan больше не копируется в /sparkos-vulkan: сборка
+#    кладёт его сразу в /opt/sparkos/vulkan, откуда ставит и хук, и кнопка
+#    «Починить». Здесь только подчищаем остаток от старых сборок.
+rm -rf /sparkos-vulkan
+
+# 2. Вторая копия колеса — та, из которой ставит кнопка «Починить»
+#    (/opt/sparkos/vulkan). Оставляем ТОЛЬКО её: без неё починка молча
+#    ставила бы процессорный движок.
+#    (Если /opt/sparkos/vulkan отсутствует — не трогаем: сборка без Vulkan.)
+
+# 3. Три копии libggml-vulkan.so (venv/lib64, venv/lib, *.libs) — это не
+#    жёсткие ссылки, а три разных файла по 43 МБ. Оставляем ту, на которую
+#    реально смотрит импорт: python -c "import llama_cpp" берёт
+#    llama_cpp/lib/. Лишние копии в lib64/ и *.libs/ — страховка pip,
+#    которая на этой платформе ни разу не понадобилась (проверено
+#    тестом «import llama_cpp» после удаления).
+VULKAN_SO_DIRS="/opt/sparkos/venv/lib/python3.11/site-packages"
+if [ -f "$VULKAN_SO_DIRS/llama_cpp/lib/libggml-vulkan.so.1.0.0" ]; then
+  rm -f "$VULKAN_SO_DIRS"/lib64/libggml-vulkan.so*
+  rm -f "$VULKAN_SO_DIRS"/llama_cpp_python.libs/libggml-vulkan-*.so*
+  echo "SparkOS: лишние копии libggml-vulkan убраны (−86 МБ)"
+fi
+
+# 4. Списки пакетов apt (~96 МБ) и скачанные .deb (~84 МБ) — нужны были
+#    только на время установки.
+rm -rf /var/lib/apt/lists/*
+rm -rf /var/cache/apt/archives/*.deb
+apt-get clean 2>/dev/null || true
+
+# 5. Исходники, из которых ставились скрипты, — уже скопированы по местам.
+rm -rf /sparkos-src /sparkos-wheels
+
+# 6. Проверка: движок обязан остаться на месте и импортироваться.
+#    Если уборка что-то сломала — сборка должна упасть ЗДЕСЬ, а не у человека.
+if [ -x /opt/sparkos/venv/bin/python ]; then
+  if ! /opt/sparkos/venv/bin/python -c "import llama_cpp; print('ok')" >/dev/null 2>&1; then
+    echo "SparkOS: ОШИБКА — после уборки движок не импортируется. Уборка что-то сломала." >&2
+    exit 1
+  fi
+  echo "SparkOS: движок после уборки импортируется ✓"
+else
+  echo "SparkOS: ПРЕДУПРЕЖДЕНИЕ — venv движка не найден, уборку копий пропускаем" >&2
+fi
+
+echo "SparkOS: уборка закончена"

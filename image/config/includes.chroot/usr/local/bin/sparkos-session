@@ -1,0 +1,495 @@
+#!/bin/bash
+# ══════════════════════════════════════════════════════════════════════════════
+#  SparkOS · единственная сессия
+#
+#  Ни дисплей-менеджера, ни рабочего стола, ни оконного менеджера общего
+#  назначения. Только сервер SparkOS и одно окно браузера во весь экран.
+#
+#  ВАЖНО про Chromium в Debian:
+#  Chromium из Debian собран БЕЗ платформы ozone/drm (в debian/rules нет ни
+#  слова «ozone»), поэтому --ozone-platform=drm не работает и даёт ЧЁРНЫЙ
+#  ЭКРАН. Отдельного киоск-движка в системе нет, поэтому окно выводится
+#  через самый лёгкий из доступных хостов: Xorg (xinit) либо Weston.
+#
+#  ВАЖНО про пользователя:
+#  Скрипт запускается юнитом sparkos-session.service (пользователь spark),
+#  а также страхуется через ~/.profile при входе на tty1,
+#  то есть УЖЕ от пользователя spark. Никакого su/sudo здесь быть не должно:
+#  su потребует пароль и повесит загрузку.
+#
+#  Если человек хочет «аварийный» терминал — Ctrl+Alt+F2.
+# ══════════════════════════════════════════════════════════════════════════════
+set -uo pipefail
+
+APP=/opt/sparkos
+VENV="$APP/venv"
+LOG=/var/log/sparkos
+ME=$(id -un)
+MY_UID=$(id -u)
+
+# журнал: если каталог недоступен — пишем в домашний, но не падаем
+if ! mkdir -p "$LOG" 2>/dev/null || [ ! -w "$LOG" ]; then
+  LOG="$HOME/.sparkos/log"
+  mkdir -p "$LOG" 2>/dev/null || LOG=/tmp
+fi
+
+# tty_say: сообщение человеку. Если /dev/tty1 недоступен (например, нас
+# запустил systemd и мы не владеем терминалом) — печатаем в stdout,
+# systemd перенаправит его на tty.
+tty_say() { echo "$*" >/dev/tty1 2>/dev/null || echo "$*"; }
+
+# XDG_RUNTIME_DIR нужен chromium и pulseaudio; берём реальный uid, а не «1000»
+# наугад. Без этого блока переменная RUNTIME не определена, а при `set -u`
+# скрипт падает с «RUNTIME: unbound variable» — именно это и было видно
+# на экране после «Готово. Запускаю интерфейс…». Блок восстановлен.
+RUNTIME="/run/user/$MY_UID"
+mkdir -p "$RUNTIME" 2>/dev/null || true
+if [ ! -w "$RUNTIME" ]; then
+  RUNTIME="$HOME/.sparkos/run"
+  mkdir -p "$RUNTIME" 2>/dev/null || true
+fi
+chmod 700 "$RUNTIME" 2>/dev/null || true
+
+# ── ждём первую настройку ───────────────────────────────────────────────────
+if [ ! -f /var/lib/sparkos/.setup-done ]; then
+  clear >/dev/tty1 2>/dev/null || true
+  tty_say "SparkOS настраивается, осталось немного…"
+  WAITED=0
+  while [ ! -f /var/lib/sparkos/.setup-done ]; do
+    sleep 1
+    WAITED=$((WAITED + 1))
+    # не ждём вечно: если настройка застряла, показываем экран с причиной
+    if [ "$WAITED" -ge 180 ]; then
+      tty_say "SparkOS: первая настройка не завершилась за 3 минуты."
+      tty_say "Смотрите: sparkos-setup.service  и  /var/log/sparkos-setup.log"
+      break
+    fi
+  done
+fi
+
+# ── 0. Загрузились с УСТАНОВОЧНОЙ флешки? ───────────────────────────────────
+LIVE=0
+if [ -d /lib/live/mount/medium ] || [ -d /run/live/medium ]; then LIVE=1; fi
+
+INSTALL_UI="http://127.0.0.1:7077/"
+if [ "$LIVE" = "1" ]; then
+  INSTALL_UI="http://127.0.0.1:7077/setup"
+fi
+
+# Direct CLI installation is intentionally absent: only the authenticated
+# web setup flow may reach the fixed admin helper and root-only installer.
+
+# ── 0.5. Звук ───────────────────────────────────────────────────────────────
+#  Без этого «сделай потише» не работает вовсе: pactl разговаривает с
+#  демоном PulseAudio, и если демона нет — команда просто отказывает.
+#  В образе есть и pulseaudio, и alsa-utils; запускаем PulseAudio от текущего
+#  пользователя (для вывода на ноутбуке этого достаточно).
+#
+#  Запускаем ДО сервера: инструмент hardware должен найти живой pactl.
+#  Если не получилось — не падаем: amixer работает и без демона.
+if command -v pulseaudio >/dev/null 2>&1; then
+  XDG_RUNTIME_DIR="$RUNTIME" pulseaudio --start --exit-idle-time=-1 \
+      >>"$LOG/audio.log" 2>&1 || true
+fi
+#  Немного поднять общий уровень: на многих ноутбуках ALSA по умолчанию
+#  стартует на 40%, и человек думает, что звук сломан.
+if command -v amixer >/dev/null 2>&1; then
+  amixer -q sset Master 70% unmute >>"$LOG/audio.log" 2>&1 || true
+fi
+
+# ── 1. Ядро SparkOS в фоне. Слушает только 127.0.0.1. ───────────────────────
+if [ ! -x "$VENV/bin/python" ]; then
+  tty_say "SparkOS: нет python-окружения ($VENV). Запустите sparkos-doctor."
+fi
+
+# PYTHONPATH, а не только cd: `python -m sparkos.server` ищет пакет в
+# sys.path, куда текущий каталог попадает лишь при запуске скрипта, но не
+# при `-m` из произвольного места. Раньше запуск шёл из /home/spark, сервер
+# падал с ModuleNotFoundError: No module named 'sparkos', сессия 120 секунд
+# ждала порт и молча выходила — человек видел приглашение входа вместо
+# интерфейса. cd оставлен для относительных путей внутри приложения.
+cd "$APP" 2>/dev/null || true
+SPARKOS_SERVER=1 XDG_RUNTIME_DIR="$RUNTIME" PYTHONPATH="$APP${PYTHONPATH:+:$PYTHONPATH}" \
+  "$VENV/bin/python" -m sparkos.server --port 7077 >"$LOG/server.log" 2>&1 &
+SRV=$!
+
+READY=0
+HTML=""
+for _ in $(seq 1 240); do
+  # /api/status requires a session.  Readiness must instead validate the
+  # session-issuing SparkOS HTML and the still-live child process.  The HTML
+  # stays in memory: its session token is never written to a log.
+  if HTML=$(curl -fs --max-time 2 --max-filesize 262144 http://127.0.0.1:7077/ 2>/dev/null); then
+    if grep -q '<title>SparkOS</title>' <<<"$HTML" \
+       && grep -q '<meta name="sparkos-session" content="[A-Za-z0-9_-]\{32,\}">' <<<"$HTML" \
+       && kill -0 "$SRV" 2>/dev/null; then
+      READY=1
+      break
+    fi
+  fi
+  kill -0 "$SRV" 2>/dev/null || break
+  sleep 0.5
+done
+unset HTML
+
+# Сервер не поднялся — говорим причину сразу, а не ждём молча.
+# Без этого человек видел пустой экран или приглашение входа без подсказки.
+if [ "$READY" != "1" ]; then
+  tty_say "SparkOS: ядро системы не запустилось."
+  tty_say "Причина (последние строки $LOG/server.log):"
+  tail -n 6 "$LOG/server.log" 2>/dev/null | while IFS= read -r line; do tty_say "  $line"; done
+  tty_say "Диагностика: sparkos-doctor (Ctrl+Alt+F2)"
+  sleep 900
+  exit 1
+fi
+
+# ── 2. Единственное окно системы ────────────────────────────────────────────
+CHROME_BIN=""
+for c in chromium chromium-browser google-chrome; do
+  command -v "$c" >/dev/null 2>&1 && { CHROME_BIN="$c"; break; }
+done
+
+# One audited client for both display backends.  It keeps Chromium's sandbox
+# enabled and accepts only the exact loopback SparkOS URL.
+KIOSK_CLIENT=/usr/local/bin/sparkos-kiosk-chromium
+
+# Xorg: основной путь.
+#
+# ПОЧЕМУ НЕ startx И НЕ xinit:
+#   startx, не найдя $HOME/.xinitrc, молча берёт системный
+#   /etc/X11/xinit/xinitrc → тот запускает /etc/X11/Xsession, а Xsession ищет
+#   ~/.xsession. В итоге человек видит окно «unable to start X session —
+#   no /home/spark/.xsession file». Ровно это ловилось в QEMU.
+#   xinit путь к клиенту принимает, но при малейшей проблеме с файлом ведёт
+#   себя так же непрозрачно.
+#
+# Поэтому поднимаем Xorg сами и запускаем общий kiosk client на нём:
+# никаких rc-файлов; display backend и Chromium flags видны в одном месте.
+start_chrome_x11() {
+  command -v Xorg  >/dev/null 2>&1 || return 1
+  command -v xauth >/dev/null 2>&1 || return 1
+  [ -x "$KIOSK_CLIENT" ] || return 1
+  local XAUTHORITY="$RUNTIME/Xauthority"
+  export XAUTHORITY
+
+  {
+    echo "=== SPARKOS x11 ==="
+    echo "uid=$(id -u) HOME=$HOME RUNTIME=$RUNTIME"
+    echo "Xorg=$(command -v Xorg) client=$KIOSK_CLIENT"
+  } >>"$LOG/ui.log" 2>&1
+
+  # Свой X-сервер на vt1 (эта версия Xorg не знает -keeptty, не передаём).
+  { echo "=== попытка Xorg ==="; echo "uid=$(id -u) HOME=$HOME RUNTIME=$RUNTIME"
+    echo "Xorg=$(command -v Xorg) client=$KIOSK_CLIENT"; } \
+      >"$LOG/xorg-attempt.log" 2>&1
+
+  # Fresh per-session X11 credential.  Access control stays enabled; only the
+  # client with this 0600 runtime file can connect to the local X socket.
+  rm -f -- "$XAUTHORITY" "$XAUTHORITY-c" "$XAUTHORITY-l"
+  (umask 077; : >"$XAUTHORITY") || return 1
+  local cookie=""
+  cookie=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return 1
+  if [[ ! "$cookie" =~ ^[0-9a-f]{32}$ ]]; then
+    echo "SparkOS: не удалось создать X11 cookie" >>"$LOG/ui.log" 2>&1
+    return 1
+  fi
+  if ! xauth -f "$XAUTHORITY" add :0 MIT-MAGIC-COOKIE-1 "$cookie" \
+       >>"$LOG/ui.log" 2>&1; then
+    unset cookie
+    echo "SparkOS: xauth не создал credential" >>"$LOG/ui.log" 2>&1
+    return 1
+  fi
+  unset cookie
+  chmod 600 "$XAUTHORITY" || return 1
+
+  # -novtswitch: Xorg запускается от spark (uid 1000) и НЕ имеет права
+  # переключать виртуальный терминал — без этого флага он падает с
+  # "xf86OpenConsole: Switching VT failed" (поймано в QEMU 01.12.2026).
+  # -keeptty тоже нужен: управляющий терминал остаётся у сессии.
+  #
+  # ── ЖДЁМ ВИДЕОКАРТУ (иначе белое окно) ─────────────────────────────────
+  # При ПЕРВОЙ загрузке Xorg стартует раньше, чем ядро создаст узел
+  # /dev/dri/card0 или /dev/fb0. Тогда в логе:
+  #     (EE) open /dev/dri/card0: No such file or directory
+  #     (EE) No devices detected.
+  #     Fatal server error: no screens found
+  # и человек видит ПУСТОЕ БЕЛОЕ окно (chromium жив, рисовать некуда).
+  # При перезапуске сессии всё работало — именно потому, что узлы уже были.
+  # Ждём до 10 с: обычно устройство появляется за доли секунды.
+  # На реальном железе драйвер грузит firmware и поднимается дольше, чем в
+  # QEMU: 10 секунд может не хватить. Ждём до 20 с и принимаем ЛЮБУЮ карту
+  # (/dev/dri/card*), а не только card0: у гибридных ноутбуков первым может
+  # появиться card1.
+  local w=0
+  while [ "$w" -lt 200 ]; do
+    [ -e /dev/fb0 ] && break
+    ls /dev/dri/card* >/dev/null 2>&1 && break
+    sleep 0.1
+    w=$((w + 1))
+  done
+  { echo "устройства видео: $(ls /dev/dri/ 2>/dev/null | tr '\n' ' ') /dev/fb0=$([ -e /dev/fb0 ] && echo да || echo нет) (ждали $((w / 10)) c)"; } >>"$LOG/xorg.log" 2>&1
+
+  XDG_RUNTIME_DIR="$RUNTIME" XAUTHORITY="$XAUTHORITY" \
+    Xorg :0 vt1 -nolisten tcp -auth "$XAUTHORITY" -novtswitch -keeptty \
+      >>"$LOG/xorg.log" 2>&1 &
+  local xpid=$!
+
+  # Ждём сокет X (до 15 с): мгновенный запуск chromium до готовности X
+  # даёт «Missing X server» и пустой экран.
+  local i=0
+  while [ "$i" -lt 150 ]; do
+    if [ -S /tmp/.X11-unix/X0 ] || ! kill -0 "$xpid" 2>/dev/null; then break; fi
+    sleep 0.2
+    i=$((i + 1))
+  done
+
+  # сокет должен появиться; если Xorg жив, но сокета нет — это тоже отказ
+  if kill -0 "$xpid" 2>/dev/null && [ ! -S /tmp/.X11-unix/X0 ]; then
+    { echo "SparkOS: Xorg жив, но сокет /tmp/.X11-unix/X0 не появился за 30 с."
+      tail -n 20 "$LOG/xorg.log" 2>/dev/null; } >>"$LOG/ui.log" 2>&1
+    kill "$xpid" 2>/dev/null
+    return 1
+  fi
+
+  if ! kill -0 "$xpid" 2>/dev/null; then
+    echo "SparkOS: Xorg завершился, не дойдя до окна." >>"$LOG/ui.log"
+    tail -n 8 "$LOG/ui.log" 2>/dev/null >/dev/tty1 2>/dev/null || true
+    return 1
+  fi
+
+  # ── РАСКЛАДКА КЛАВИАТУРЫ: АНГЛИЙСКАЯ + РУССКАЯ ─────────────────────────
+  # Человек 05.12.2026: «не могу переключиться на русскую раскладку».
+  # Причина была не в настройке, а в её отсутствии: в образе не было
+  # setxkbmap вовсе, и Xorg поднимался с одной английской раскладкой.
+  #
+  # Что делаем:
+  #   ru,us — русская ПЕРВОЙ. По умолчанию печатается по-русски (так удобнее:
+  #           система и интерфейс русские), английский — переключением.
+  #   grp:alt_shift_toggle — привычное всем сочетание, как в Windows.
+  #   grp:win_space_toggle — второе привычное (Win+Пробел, как в Windows 10/11).
+  #   compose:ralt — правый Alt для составных символов (не мешает остальному).
+  #   terminate:ctrl_alt_bksp — страховка: Ctrl+Alt+Backspace перезапускает X,
+  #           если окно зависло. В киоске это единственный доступный способ.
+  #
+  # setxkbmap может отсутствовать (старая сборка без x11-xkb-utils) — тогда
+  # не падаем: интерфейс важнее раскладки. Но пишем в журнал честно.
+  if command -v setxkbmap >/dev/null 2>&1; then
+    DISPLAY=:0 XAUTHORITY="$XAUTHORITY" \
+      setxkbmap -layout "ru,us" -option "grp:alt_shift_toggle" \
+                -option "grp:win_space_toggle" -option "compose:ralt" \
+                -option "terminate:ctrl_alt_bksp" >>"$LOG/ui.log" 2>&1 \
+      && echo "SparkOS: раскладка ru+us включена (Alt+Shift или Win+Пробел)" >>"$LOG/ui.log" \
+      || echo "SparkOS: не удалось включить раскладку ru (setxkbmap отказал)" >>"$LOG/ui.log"
+  else
+    echo "SparkOS: нет setxkbmap — раскладка останется только английской" >>"$LOG/ui.log"
+  fi
+
+  # Страховка: сервер должен отвечать, иначе chromium упадёт молча.
+  if ! DISPLAY=:0 XAUTHORITY="$XAUTHORITY" xdpyinfo >/dev/null 2>&1; then
+    { echo "SparkOS: X-сервер не отвечает на :0 (xdpyinfo)."
+      tail -n 25 "$LOG/xorg.log" 2>/dev/null
+      grep -E "\(EE\)" /var/log/Xorg.0.log 2>/dev/null | tail -n 10; } >>"$LOG/ui.log" 2>&1
+    kill "$xpid" 2>/dev/null; wait "$xpid" 2>/dev/null
+    return 1
+  fi
+
+  # ── ЕДИНСТВЕННОЕ ОКНО СИСТЕМЫ + СТОРОЖ ПУСТОГО ЭКРАНА ────────────────────
+  # На живом железе 02.12.2026 человек увидел БЕЛОЕ окно с курсором после
+  # установки; со второй перезагрузки всё заработало. Причина зависит от
+  # машины и момента старта — ловить её «по логам» нельзя, а вот увидеть
+  # результат можно: снимок экрана, который делает сам Xorg (xwd).
+  #
+  # Логика простая и безопасная:
+  #   · запустили браузер, ждём до 25 с;
+  #   · снимаем экран и считаем долю самого частого цвета;
+  #   · если экран ОДНОЦВЕТНЫЙ (белый/чёрный — всё равно) — значит окно
+  #     не отрисовалось: закрываем браузер и пробуем ещё раз (до 3 попыток);
+  #   · если за 3 попытки не вышло — показываем экран с причиной, а не
+  #     оставляем человека смотреть в белое полотно.
+  #
+  # Такой сторож не зависит от драйвера, GPU, модели ноутбука и версии
+  # Chromium: он судит по фактической картинке.
+  local attempt=1 rc=0
+  while [ "$attempt" -le 3 ]; do
+    DISPLAY=:0 XAUTHORITY="$XAUTHORITY" SPARKOS_KIOSK_URL="$INSTALL_UI" \
+      "$KIOSK_CLIENT" >"$LOG/ui-chromium-$attempt.log" 2>&1 &
+    local cpid=$!
+
+    # ── НЕСКОЛЬКО ПРОВЕРОК ПОДРЯД, А НЕ ОДНА ───────────────────────────
+    # Одна проверка «через 25 секунд» опасна: на медленной машине страница
+    # ещё грузится, мы решим, что экран пустой, и убьём рабочее окно.
+    # Поэтому смотрим ТРИЖДЫ с паузами; «пусто» объявляем, только если
+    # экран пуст ВО ВСЕ ТРИ раза. Как только увидели содержимое — успех.
+    local shot="$LOG/screen-$attempt.xwd" verdict=2 checks=0
+    while [ "$checks" -lt 3 ]; do
+      sleep 9
+      checks=$((checks + 1))
+      if ! command -v xwd >/dev/null 2>&1 || [ ! -f /usr/local/lib/sparkos-blankcheck.py ]; then
+        verdict=2; break
+      fi
+      DISPLAY=:0 XAUTHORITY="$XAUTHORITY" \
+        xwd -root -silent -out "$shot" >>"$LOG/ui.log" 2>&1 || true
+      if [ ! -s "$shot" ]; then verdict=2; break; fi
+      python3 /usr/local/lib/sparkos-blankcheck.py "$shot" >>"$LOG/ui.log" 2>&1
+      verdict=$?
+      rm -f "$shot" 2>/dev/null || true
+      [ "$verdict" != "0" ] && break     # есть картинка (или не смогли) — хватит
+    done
+
+    { echo "попытка $attempt: браузер pid=$cpid, экран verdict=$verdict (0=пустой,1=есть,2=неясно)"
+      tail -n 3 "$LOG/ui-chromium-$attempt.log" 2>/dev/null | sed 's/^/   log: /'; } >>"$LOG/ui.log" 2>&1
+
+    # 1 = на экране есть содержимое → это успех, дальше просто ждём браузер
+    if [ "$verdict" = "1" ]; then
+      echo "SparkOS: окно отрисовалось (попытка $attempt)." >>"$LOG/ui.log"
+      break
+    fi
+
+    # 2 = проверить не смогли (нет xwd/снимок не вышел). Не наказываем
+    # браузер за нашу слепоту: считаем, что он работает.
+    if [ "$verdict" = "2" ]; then
+      echo "SparkOS: проверить экран не удалось — считаю окно рабочим." >>"$LOG/ui.log"
+      break
+    fi
+
+    # 0 = пустой экран. Браузер жив, но ничего не нарисовал.
+    echo "SparkOS: экран ПУСТОЙ (попытка $attempt из 3) — перезапускаю окно." >>"$LOG/ui.log"
+    kill "$cpid" 2>/dev/null
+    wait "$cpid" 2>/dev/null
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+
+  if [ "$attempt" -gt 3 ]; then
+    echo "SparkOS: три попытки не дали картинки — показываю причину." >>"$LOG/ui.log"
+    kill "$xpid" 2>/dev/null
+    wait "$xpid" 2>/dev/null
+    return 1
+  fi
+
+  # Ждём завершения браузера (это и есть «окно открыто» для человека).
+  wait "$cpid" 2>/dev/null
+  rc=$?
+
+  kill "$xpid" 2>/dev/null
+  wait "$xpid" 2>/dev/null
+  if [ "$rc" -ne 0 ]; then
+    {
+      echo "SparkOS: браузер завершился с кодом $rc."
+      tail -n 6 "$LOG/ui.log" 2>/dev/null | sed 's/^/   /'
+      echo "   полный лог: $LOG/ui.log"
+    } >/dev/tty1 2>/dev/null
+  fi
+  return "$rc"
+}
+
+# Weston: резервный путь через DRM/KMS (kiosk-shell)
+start_chrome_weston() {
+  command -v weston >/dev/null 2>&1 || return 1
+  [ -x "$KIOSK_CLIENT" ] || return 1
+  local WRT="$HOME/.sparkos/weston"
+  [ ! -L "$WRT" ] || return 1
+  mkdir -p "$WRT" || return 1
+  chmod 700 "$WRT" || return 1
+  # Weston парсит аргументы после "--" как свои.  Kiosk-shell поэтому
+  # запускает тот же wrapper, что и X11; URL передаётся через environment.
+  mkdir -p "$HOME/.config/weston" || return 1
+  chmod 700 "$HOME/.config/weston" || return 1
+  cat > "$HOME/.config/weston/kiosk.ini" <<'WEOF'
+[core]
+idle-time=0
+[kiosk-shell]
+command=/usr/local/bin/sparkos-kiosk-chromium
+WEOF
+  chmod 600 "$HOME/.config/weston/kiosk.ini" || return 1
+  SPARKOS_KIOSK_URL="$INSTALL_UI" \
+    XDG_RUNTIME_DIR="$WRT" XDG_CONFIG_HOME="$HOME/.config" weston \
+      --backend=drm-backend.so --tty=1 --idle-time=0 \
+      --shell=kiosk-shell.so --config="$HOME/.config/weston/kiosk.ini" \
+      >>"$LOG/ui.log" 2>&1
+}
+
+# ── 3. Понятный экран, если окно не поднялось ───────────────────────────────
+fail_screen() {
+  clear >/dev/tty1 2>/dev/null || true
+  {
+    echo ""
+    echo "  ══════════════════════════════════════════════"
+    echo "   SparkOS: не удалось открыть окно системы"
+    echo "  ══════════════════════════════════════════════"
+    echo ""
+    if [ "$READY" = "1" ]; then
+      echo "   Ядро SparkOS работает — дело только в экране."
+    else
+      echo "   Ядро SparkOS тоже не запустилось (см. ниже)."
+    fi
+    echo ""
+    echo "   Что можно сделать прямо сейчас:"
+    echo "   1) Ctrl+Alt+F2, войдите как $ME, затем введите: sparkos-doctor"
+    echo "   2) Перезагрузитесь и выберите в меню «Безопасный режим»."
+    echo ""
+    echo "   Последние строки журналов:"
+    echo "   ── $LOG/server.log ──"
+    tail -n 8 "$LOG/server.log" 2>/dev/null | sed 's/^/   /'
+    echo "   ── $LOG/ui-chromium.log ──"
+    tail -n 10 "$LOG/ui-chromium.log" 2>/dev/null | sed 's/^/   /'
+    echo "   ── Xorg: последние строки ──"
+    tail -n 20 "$LOG/xorg.log" 2>/dev/null | sed 's/^/   /'
+    echo "   ── Xorg.0.log: ошибки ──"
+    grep -E "\(EE\)|Fatal|no screens|Cannot|failed" /var/log/Xorg.0.log 2>/dev/null | tail -n 8 | sed 's/^/   /'
+    echo ""
+  } >/dev/tty1 2>/dev/null
+}
+
+if [ -z "$CHROME_BIN" ] || [ ! -x "$KIOSK_CLIENT" ]; then
+  tty_say "SparkOS: нет браузера или $KIOSK_CLIENT — нечего показывать."
+  fail_screen
+  read -r -t 0 _ </dev/tty1 2>/dev/null || sleep 3600
+  exit 0
+fi
+
+# Порядок попыток. startx возвращает код 0, когда Xorg ЗАВЕРШИЛСЯ, — в том
+# числе когда он упал сразу после старта. Поэтому одного кода мало: раньше
+# при падении Xorg скрипт молча доходил до конца, и человек видел приглашение
+# входа вместо объяснения. Теперь любая неудача заканчивается fail_screen:
+# экран с причиной лучше пустого логина.
+UI_UP=0
+
+# ── ДО ТРЁХ ПОПЫТОК Xorg ────────────────────────────────────────────────────
+# На живом железе 02.12.2026 после установки первая загрузка показала белое
+# окно, а со ВТОРОЙ перезагрузки всё открылось само. Значит в момент первого
+# старта Xorg не смог взять экран: драйвер ещё не поднялся, DRM-мастер не
+# выдан, KMS не готов — причин много, а лечится всё одним: повторить.
+# Раньше попытка была ОДНА, и любой сбой на первой загрузке означал пустой
+# экран до ручной перезагрузки.
+#
+# Между попытками — пауза с ростом (3, 6 с): этого хватает, чтобы ядро
+# досоздало /dev/dri/card0 и udev применил права.
+for try in 1 2 3; do
+  start_chrome_x11
+  RC=$?
+  if [ "$RC" -eq 0 ] && [ -s "$LOG/ui.log" ] && ! grep -qiE "no screens found|Fatal server error|Cannot open" "$LOG/ui.log"; then
+    UI_UP=1
+    break
+  fi
+  if [ "$try" -lt 3 ]; then
+    echo "SparkOS: попытка Xorg $try не удалась — повтор через $((try * 3)) с." >>"$LOG/ui.log" 2>&1
+    tty_say "SparkOS: экран не открылся с первой попытки, пробую ещё раз…"
+    sleep $((try * 3))
+    # сбрасываем прошлые ошибки, иначе проверка выше будет валиться вечно
+    : >"$LOG/ui.log" 2>/dev/null || true
+  fi
+done
+
+if [ "$UI_UP" = "0" ]; then
+  start_chrome_weston
+  RC=$?
+  [ "$RC" -eq 0 ] && UI_UP=1
+fi
+
+if [ "$UI_UP" = "0" ]; then
+  fail_screen
+  # Держим экран: без этого getty перепечатает приглашение входа поверх
+  # объяснения, и человек снова останется без подсказки.
+  sleep 3600
+fi

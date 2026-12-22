@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Narrow privileged helper for atomic SparkOS configuration-file edits.
+
+Input: one JSON object on stdin. Output: one JSON result on stdout.
+Only existing root-owned regular files under a small fixed allowlist are
+accepted. This is deliberately not a shell or a general-purpose file copier.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import base64
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import secrets
+import stat
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+FORMAT = "sparkos-file-transaction-v2"
+MAX_REQUEST = 2 * 1024 * 1024
+MAX_FILE = 1024 * 1024
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+XATTR_PREFIXES = ("user.",)
+XATTR_EXACT = {"security.selinux", "system.posix_acl_access", "system.posix_acl_default"}
+
+
+def _fail(message: str, meta: dict[str, Any] | None = None) -> None:
+    print(json.dumps({"ok": False, "text": message, "meta": meta or {}}, ensure_ascii=False))
+    raise SystemExit(1)
+
+
+def _ok(message: str, meta: dict[str, Any]) -> None:
+    print(json.dumps({"ok": True, "text": message, "meta": meta}, ensure_ascii=False))
+    raise SystemExit(0)
+
+
+def _safe_path(value: Any, *, must_exist: bool = True) -> Path:
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError("путь должен быть непустой строкой")
+    if not os.path.isabs(value):
+        raise ValueError("нужен абсолютный путь")
+    raw = Path(value)
+    if ".." in raw.parts:
+        raise ValueError("компонент '..' в пути запрещён")
+    path = Path(os.path.normpath(value))
+    cursor = Path("/")
+    for part in path.parts[1:]:
+        cursor = cursor / part
+        try:
+            st = os.lstat(cursor)
+        except FileNotFoundError:
+            if must_exist:
+                raise ValueError(f"путь не найден: {cursor}")
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"symlink в пути запрещён: {cursor}")
+    if must_exist and not os.path.lexists(path):
+        raise ValueError(f"путь не найден: {path}")
+    return path
+
+
+def _target_allowed(target: Path) -> bool:
+    for raw_root in ("/opt/sparkos", "/etc/sparkos", "/etc/modprobe.d"):
+        try:
+            root = _safe_path(raw_root, must_exist=True)
+        except (OSError, ValueError):
+            continue
+        if target == root or root not in target.parents:
+            continue
+        # Prevent an unprivileged user from replacing a parent directory while
+        # the privileged process is resolving the final filename.
+        parent = target.parent
+        safe = True
+        while True:
+            try:
+                st = os.lstat(parent)
+            except OSError:
+                safe = False
+                break
+            if (not stat.S_ISDIR(st.st_mode) or st.st_uid != 0
+                    or stat.S_IMODE(st.st_mode) & 0o022):
+                safe = False
+                break
+            if parent == root:
+                break
+            if root not in parent.parents:
+                safe = False
+                break
+            parent = parent.parent
+        if safe:
+            return True
+    return False
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read_regular(path: Path) -> tuple[bytes, os.stat_result, dict[str, str]]:
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    fd = os.open(path, flags)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("цель должна быть обычным файлом")
+        if before.st_nlink != 1:
+            raise ValueError("файл с hardlink не принимается")
+        if before.st_uid != 0 or before.st_gid != 0:
+            raise ValueError("изменять можно только root:root-файлы")
+        if stat.S_IMODE(before.st_mode) & 0o022:
+            raise ValueError("цель с group/world-write правами не принимается")
+        if before.st_size > MAX_FILE:
+            raise ValueError(f"файл больше лимита {MAX_FILE} байт")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, MAX_FILE + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_FILE:
+                raise ValueError(f"файл больше лимита {MAX_FILE} байт")
+        data = b"".join(chunks)
+        if len(data) != before.st_size:
+            raise ValueError("размер файла изменился во время чтения; повторите операцию")
+        attrs: dict[str, str] = {}
+        attrs_size = 0
+        if hasattr(os, "listxattr"):
+            try:
+                names = os.listxattr(fd)
+            except OSError as exc:
+                if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+                    raise
+                names = []
+            for name in names:
+                if not (name in XATTR_EXACT or name.startswith(XATTR_PREFIXES)):
+                    continue
+                value = os.getxattr(fd, name)
+                attrs_size += len(value)
+                if attrs_size > 60000:
+                    raise ValueError("суммарный размер xattr превышает безопасный лимит")
+                attrs[name] = base64.b64encode(value).decode("ascii")
+        after = os.fstat(fd)
+        signature_before = (before.st_dev, before.st_ino, before.st_mode,
+                            before.st_uid, before.st_gid, before.st_nlink,
+                            before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        signature_after = (after.st_dev, after.st_ino, after.st_mode,
+                           after.st_uid, after.st_gid, after.st_nlink,
+                           after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        if signature_before != signature_after:
+            raise ValueError("файл или его метаданные изменились во время чтения; повторите операцию")
+        return data, before, attrs
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_exclusive(path: Path, data: bytes, mode: int, uid: int, gid: int) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, mode)
+    try:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("короткая запись резервной копии")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_manifest(path: Path, value: dict[str, Any], uid: int, gid: int) -> None:
+    tmp = path.with_name(path.name + ".tmp-" + secrets.token_hex(8))
+    data = (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    try:
+        _write_exclusive(tmp, data, 0o600, uid, gid)
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _ensure_backup_root(uid: int) -> Path:
+    """Prepare root-only transaction storage outside user-writable SPARKOS_HOME."""
+    parent = Path("/var/lib/sparkos")
+    lib_dir = _safe_path("/var/lib", must_exist=True)
+    lib_stat = os.lstat(lib_dir)
+    if (not stat.S_ISDIR(lib_stat.st_mode) or lib_stat.st_uid != 0
+            or stat.S_IMODE(lib_stat.st_mode) & 0o022):
+        raise ValueError("/var/lib должен быть безопасным root-каталогом")
+    parent_created = False
+    try:
+        parent_stat = os.lstat(parent)
+    except FileNotFoundError:
+        os.mkdir(parent, 0o755)
+        parent_created = True
+        parent_stat = os.lstat(parent)
+    if (not stat.S_ISDIR(parent_stat.st_mode) or parent_stat.st_uid != 0
+            or stat.S_IMODE(parent_stat.st_mode) & 0o022):
+        raise ValueError("/var/lib/sparkos должен быть безопасным root-каталогом")
+    if parent_created:
+        _fsync_dir(parent)
+        _fsync_dir(parent.parent)
+
+    root = parent / "file-transactions"
+    uid_root = root / str(uid)
+    for directory in (root, uid_root):
+        created = False
+        try:
+            st = os.lstat(directory)
+        except FileNotFoundError:
+            os.mkdir(directory, 0o700)
+            created = True
+            st = os.lstat(directory)
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid != 0
+                or stat.S_IMODE(st.st_mode) & 0o077):
+            raise ValueError(f"небезопасный root-каталог транзакций: {directory}")
+        os.chmod(directory, 0o700)
+        _fsync_dir(directory)
+        if created:
+            _fsync_dir(directory.parent)
+    return uid_root
+
+
+@contextmanager
+def _target_lock(root: Path, target: Path):
+    """Serialize helper write/restore operations for one canonical target path."""
+    lock_name = hashlib.sha256(os.fsencode(str(target))).hexdigest()
+    lock_path = root / f".target-{lock_name}.lock"
+    flags = (os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_gid != 0
+                or st.st_nlink != 1):
+            raise ValueError("файл блокировки транзакции должен быть root:root обычным файлом")
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("для этого файла уже выполняется системная транзакция; повторите позже") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _new_transaction(root: Path, target: Path, sparkos_home: Path,
+                     kind: str, before: bytes, before_stat: os.stat_result,
+                     before_xattrs: dict[str, str], intended_after_sha: str,
+                     extra: dict[str, Any] | None = None) -> tuple[Path, Path, dict[str, Any]]:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    txn_id = f"{stamp}-{uuid.uuid4().hex}"
+    txn_dir = root / txn_id
+    os.mkdir(txn_dir, 0o700)
+    os.chmod(txn_dir, 0o700)
+    backup_path = txn_dir / "before.bin"
+    _write_exclusive(backup_path, before, 0o600, 0, 0)
+    if _sha(backup_path.read_bytes()) != _sha(before):
+        raise OSError("проверка резервной копии не прошла")
+    manifest: dict[str, Any] = {
+        "format": FORMAT,
+        "transaction_id": txn_id,
+        "kind": kind,
+        "state": "prepared",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "target": str(target),
+        "sparkos_home": str(sparkos_home),
+        "before": {
+            "file": backup_path.name,
+            "sha256": _sha(before),
+            "size": len(before),
+            "mode": stat.S_IMODE(before_stat.st_mode),
+            "uid": before_stat.st_uid,
+            "gid": before_stat.st_gid,
+            "atime_ns": before_stat.st_atime_ns,
+            "mtime_ns": before_stat.st_mtime_ns,
+            "xattrs": before_xattrs,
+        },
+        "intended_after_sha256": intended_after_sha,
+    }
+    if extra:
+        manifest.update(extra)
+    _write_manifest(txn_dir / "manifest.json", manifest, 0, 0)
+    _fsync_dir(root)
+    return txn_dir, backup_path, manifest
+
+
+def _set_xattrs(path: Path, attrs: dict[str, str]) -> None:
+    if not attrs:
+        return
+    if not hasattr(os, "setxattr"):
+        raise OSError("эта система не поддерживает восстановление xattr")
+    for name, encoded in attrs.items():
+        if not (name in XATTR_EXACT or name.startswith(XATTR_PREFIXES)):
+            raise ValueError(f"xattr вне allowlist: {name}")
+        value = base64.b64decode(encoded, validate=True)
+        if len(value) > 65536:
+            raise ValueError(f"xattr слишком велик: {name}")
+        os.setxattr(path, name, value, follow_symlinks=False)
+
+
+def _atomic_replace(target: Path, data: bytes, mode: int, atime_ns: int,
+                    mtime_ns: int, xattrs: dict[str, str]) -> None:
+    if mode & ~0o777 or mode & 0o022:
+        raise ValueError("небезопасный режим файла в manifest")
+    tmp = target.with_name(f".sparkos-{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                 getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, mode)
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("короткая запись временного файла")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.utime(tmp, ns=(atime_ns, mtime_ns), follow_symlinks=False)
+        _set_xattrs(tmp, xattrs)
+        sync_fd = os.open(tmp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0))
+        try:
+            os.fsync(sync_fd)
+        finally:
+            os.close(sync_fd)
+        os.replace(tmp, target)
+        _fsync_dir(target.parent)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _validate_expected(value: Any) -> str:
+    if not isinstance(value, str) or not HEX64.fullmatch(value.lower()):
+        raise ValueError("нужен точный expected_sha256 текущего файла")
+    return value.lower()
+
+
+def _target_and_data_dir(req: dict[str, Any], spark_uid: int) -> tuple[Path, Path]:
+    target = _safe_path(req.get("target"), must_exist=True)
+    if not _target_allowed(target):
+        raise ValueError("target вне allowlist: /opt/sparkos, /etc/sparkos, /etc/modprobe.d")
+    st = os.lstat(target)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("target должен быть обычным файлом без symlink")
+    data_dir = _safe_path(req.get("data_dir"), must_exist=True)
+    ds = os.lstat(data_dir)
+    if (not stat.S_ISDIR(ds.st_mode) or ds.st_uid != spark_uid
+            or stat.S_IMODE(ds.st_mode) & 0o022):
+        raise ValueError("SPARKOS_HOME должен быть безопасной папкой, принадлежащей spark")
+    return target, data_dir
+
+
+def _write(req: dict[str, Any], spark_uid: int, spark_gid: int) -> None:
+    target, data_dir = _target_and_data_dir(req, spark_uid)
+    expected = _validate_expected(req.get("expected_sha256"))
+    content = req.get("content")
+    if not isinstance(content, str):
+        raise ValueError("content должен быть текстом")
+    if "\x00" in content:
+        raise ValueError("NUL-символы в системных текстовых файлах запрещены")
+    new_data = content.encode("utf-8")
+    if len(new_data) > MAX_FILE:
+        raise ValueError(f"новый файл больше лимита {MAX_FILE} байт")
+    root = _ensure_backup_root(spark_uid)
+    with _target_lock(root, target):
+        _write_locked(target, data_dir, expected, new_data, root)
+
+
+def _write_locked(target: Path, data_dir: Path, expected: str,
+                  new_data: bytes, root: Path) -> None:
+    old_data, old_stat, old_xattrs = _read_regular(target)
+    old_sha = _sha(old_data)
+    if old_sha != expected:
+        raise ValueError(f"файл изменился: ожидался {expected}, сейчас {old_sha}")
+    if old_stat.st_uid != 0 or old_stat.st_gid != 0:
+        raise ValueError("изменять можно только root:root-файлы")
+    new_sha = _sha(new_data)
+    txn_dir, backup_path, manifest = _new_transaction(
+        root, target, data_dir, "write", old_data, old_stat,
+        old_xattrs, new_sha)
+    try:
+        # Recheck under the target lock before the atomic replace.
+        current, _, _ = _read_regular(target)
+        if _sha(current) != expected:
+            raise ValueError("файл изменился после создания backup; запись отменена")
+        now_ns = time.time_ns()
+        wanted_mode = stat.S_IMODE(old_stat.st_mode)
+        _atomic_replace(target, new_data, wanted_mode,
+                        old_stat.st_atime_ns, now_ns, old_xattrs)
+        applied, applied_stat, applied_xattrs = _read_regular(target)
+        applied_sha = _sha(applied)
+        if (applied_sha != new_sha or stat.S_IMODE(applied_stat.st_mode) != wanted_mode
+                or applied_stat.st_uid != old_stat.st_uid or applied_stat.st_gid != old_stat.st_gid
+                or applied_stat.st_mtime_ns != now_ns or applied_xattrs != old_xattrs):
+            raise OSError("после atomic replace не совпали содержимое или файловые метаданные")
+        manifest["state"] = "committed"
+        manifest["after_sha256"] = applied_sha
+        manifest["completed_at"] = datetime.now(timezone.utc).isoformat()
+        _write_manifest(txn_dir / "manifest.json", manifest, 0, 0)
+    except Exception as exc:
+        raise ValueError(
+            f"операция прервана после создания backup {backup_path}; manifest "
+            f"{txn_dir / 'manifest.json'}. Target мог быть заменён; проверьте его текущий SHA-256. {exc}"
+        ) from exc
+    _ok(
+        f"Файл изменён после подтверждения: {target}\n"
+        f"Проверенная резервная копия: {backup_path}\nНовый SHA-256: {applied_sha}",
+        {"path": str(target), "backup": str(backup_path), "manifest": str(txn_dir / "manifest.json"),
+         "before_sha256": old_sha, "sha256": applied_sha, "transaction_id": manifest["transaction_id"]},
+    )
+
+
+def _load_backup(backup_value: Any, target: Path, sparkos_home: Path,
+                 root: Path) -> tuple[bytes, dict[str, Any], Path]:
+    backup = _safe_path(backup_value, must_exist=True)
+    if backup.parent.parent != root or backup.name != "before.bin":
+        raise ValueError("backup должен находиться в /var/lib/sparkos/file-transactions для этого пользователя")
+    txn_stat = os.lstat(backup.parent)
+    if (not stat.S_ISDIR(txn_stat.st_mode) or txn_stat.st_uid != 0
+            or stat.S_IMODE(txn_stat.st_mode) != 0o700):
+        raise ValueError("каталог транзакции должен быть root-only")
+    st = os.lstat(backup)
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_gid != 0
+            or stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1
+            or st.st_size > MAX_FILE):
+        raise ValueError("backup должен быть root:root-файлом 0600 допустимого размера")
+    manifest_path = backup.parent / "manifest.json"
+    _safe_path(str(manifest_path), must_exist=True)
+    ms = os.lstat(manifest_path)
+    if (not stat.S_ISREG(ms.st_mode) or ms.st_uid != 0 or ms.st_gid != 0
+            or stat.S_IMODE(ms.st_mode) != 0o600 or ms.st_nlink != 1
+            or ms.st_size > 131072):
+        raise ValueError("manifest повреждён или имеет неверный тип/режим")
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
+        raise ValueError("неподдерживаемый или legacy backup без проверяемого manifest")
+    if (manifest.get("transaction_id") != backup.parent.name
+            or manifest.get("kind") not in {"write", "rollback"}
+            or manifest.get("state") not in {"prepared", "committed"}):
+        raise ValueError("manifest имеет некорректный transaction id или состояние")
+    if manifest.get("target") != str(target):
+        raise ValueError("backup создан для другого target; перенос копии запрещён")
+    if manifest.get("sparkos_home") != str(sparkos_home):
+        raise ValueError("backup создан для другого SPARKOS_HOME; перенос копии запрещён")
+    before = manifest.get("before")
+    if not isinstance(before, dict) or before.get("file") != backup.name:
+        raise ValueError("manifest не связан с указанной копией")
+    if before.get("uid") != 0 or before.get("gid") != 0:
+        raise ValueError("manifest содержит недопустимого владельца файла")
+    mode = before.get("mode")
+    if not isinstance(mode, int) or mode & ~0o777 or mode & 0o022:
+        raise ValueError("manifest содержит небезопасные права файла")
+    for time_key in ("atime_ns", "mtime_ns"):
+        if not isinstance(before.get(time_key), int) or before[time_key] < 0:
+            raise ValueError("manifest содержит некорректные временные метки")
+    expected_hash = before.get("sha256")
+    expected_size = before.get("size")
+    if (not isinstance(expected_hash, str) or not HEX64.fullmatch(expected_hash)
+            or not isinstance(expected_size, int) or expected_size < 0 or expected_size > MAX_FILE):
+        raise ValueError("manifest не содержит корректные SHA-256/размер")
+    data = backup.read_bytes()
+    if len(data) != expected_size or _sha(data) != expected_hash:
+        raise ValueError("резервная копия повреждена или не совпадает с manifest")
+    attrs = before.get("xattrs", {})
+    if not isinstance(attrs, dict):
+        raise ValueError("manifest содержит некорректные xattrs")
+    for name, encoded in attrs.items():
+        if not isinstance(name, str) or not (name in XATTR_EXACT or name.startswith(XATTR_PREFIXES)):
+            raise ValueError("manifest содержит xattr вне allowlist")
+        if not isinstance(encoded, str):
+            raise ValueError("manifest содержит некорректный xattr")
+        base64.b64decode(encoded, validate=True)
+    return data, manifest, backup
+
+
+def _restore(req: dict[str, Any], spark_uid: int, spark_gid: int) -> None:
+    target, data_dir = _target_and_data_dir(req, spark_uid)
+    expected = _validate_expected(req.get("expected_sha256"))
+    root = _ensure_backup_root(spark_uid)
+    with _target_lock(root, target):
+        _restore_locked(req, target, data_dir, expected, root)
+
+
+def _restore_locked(req: dict[str, Any], target: Path, data_dir: Path,
+                    expected: str, root: Path) -> None:
+    current, current_stat, current_xattrs = _read_regular(target)
+    current_sha = _sha(current)
+    if current_sha != expected:
+        raise ValueError(f"target изменился: ожидался {expected}, сейчас {current_sha}")
+    restore_data, source_manifest, backup_path = _load_backup(
+        req.get("backup"), target, data_dir, root)
+    current_again, _, _ = _read_regular(target)
+    if _sha(current_again) != expected:
+        raise ValueError("target изменился во время проверки; откат отменён")
+    source_before = source_manifest["before"]
+    rollback_dir, current_backup, rollback_manifest = _new_transaction(
+        root, target, data_dir, "rollback", current, current_stat,
+        current_xattrs, source_before["sha256"],
+        {"restored_from": str(backup_path), "source_transaction_id": source_manifest.get("transaction_id")})
+    try:
+        _atomic_replace(target, restore_data, source_before["mode"],
+                        source_before["atime_ns"], source_before["mtime_ns"],
+                        source_before.get("xattrs", {}))
+        restored, restored_stat, restored_xattrs = _read_regular(target)
+        restored_sha = _sha(restored)
+        if (restored_sha != source_before["sha256"]
+                or stat.S_IMODE(restored_stat.st_mode) != source_before["mode"]
+                or restored_stat.st_uid != source_before["uid"]
+                or restored_stat.st_gid != source_before["gid"]
+                or restored_stat.st_mtime_ns != source_before["mtime_ns"]
+                or restored_xattrs != source_before.get("xattrs", {})):
+            raise OSError("после восстановления не совпали содержимое или файловые метаданные")
+        rollback_manifest["state"] = "committed"
+        rollback_manifest["after_sha256"] = restored_sha
+        rollback_manifest["completed_at"] = datetime.now(timezone.utc).isoformat()
+        _write_manifest(rollback_dir / "manifest.json", rollback_manifest, 0, 0)
+    except Exception as exc:
+        raise ValueError(
+            f"откат прерван; состояние до отката сохранено в {current_backup} "
+            f"(manifest {rollback_dir / 'manifest.json'}). Target мог быть заменён; "
+            f"проверьте его текущий SHA-256. {exc}"
+        ) from exc
+    _ok(
+        f"Файл восстановлен после подтверждения: {target}\n"
+        f"Восстановлено из проверенной копии: {backup_path}\n"
+        f"Состояние до отката сохранено: {current_backup}\nНовый SHA-256: {restored_sha}",
+        {"path": str(target), "backup": str(current_backup), "restored_from": str(backup_path),
+         "sha256": restored_sha, "transaction_id": rollback_manifest["transaction_id"]},
+    )
+
+
+def main() -> None:
+    if os.geteuid() != 0:
+        _fail("helper должен запускаться через sudo")
+    try:
+        spark = pwd.getpwnam("spark")
+        raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
+        if len(raw) > MAX_REQUEST:
+            raise ValueError("запрос слишком велик")
+        req = json.loads(raw.decode("utf-8"))
+        if not isinstance(req, dict):
+            raise ValueError("ожидался JSON-объект")
+        action = req.get("action")
+        if action == "write":
+            _write(req, spark.pw_uid, spark.pw_gid)
+        elif action == "restore":
+            _restore(req, spark.pw_uid, spark.pw_gid)
+        else:
+            raise ValueError("допустимы только action=write или action=restore")
+    except SystemExit:
+        raise
+    except Exception as exc:  # defensive boundary for the privileged helper
+        _fail(
+            "Транзакция прервана: " + str(exc) + ". Не повторяйте вслепую: перед повтором проверьте "
+            "текущий SHA-256 и наличие manifest; после ошибки синхронизации target мог уже быть заменён. "
+            "Если backup был создан, он оставлен."
+        )
+
+
+if __name__ == "__main__":
+    main()
