@@ -254,6 +254,11 @@ sed -i 's|^#\?Autologin.*||' /etc/systemd/system/getty@tty1.service.d/override.c
 
 # Гасим лишние tty (оставляем аварийный Ctrl+Alt+F2)
 systemctl mask getty@tty3.service getty@tty4.service getty@tty5.service getty@tty6.service || true
+# Спавн getty@tty2 по требованию (NAutoVTs) на реальном железе 20.12.2026 не
+# сработал: Ctrl+Alt+F2 давал чёрный экран с мигающим курсором и без login:.
+# Держим аварийный терминал запущенным с самого старта; tty3–tty6 остаются
+# замаскированными. Это не пароль и не автологин — обычный промпт входа.
+systemctl enable getty@tty2.service 2>/dev/null || true
 
 # проверка live-зависимостей: мастер установки должен стартовать с флешки,
 # а сессия — найти, чем показать окно (Xorg либо Weston) и чем рисовать шрифты
