@@ -1,0 +1,1039 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SparkOS</title>
+<link rel="icon" href="/favicon.svg">
+<style>
+/* ══════════════ SPARKOS UI ══════════════ */
+:root{
+  --bg:#0b0c10; --bg2:#101218; --panel:#14161f; --panel2:#1a1d29; --line:#232736;
+  --line2:#2e3447; --txt:#eceef4; --mut:#9aa1b5; --dim:#6b7287;
+  --acc:#7c5cff; --acc2:#4fd1c5; --acc-soft:rgba(124,92,255,.14);
+  --ok:#3ddc97; --warn:#ffb454; --bad:#ff6b6b; --r:14px;
+  --shadow:0 10px 40px rgba(0,0,0,.45);
+  font-size:15px;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;background:
+    radial-gradient(1200px 600px at 85% -10%, rgba(124,92,255,.10), transparent 60%),
+    radial-gradient(900px 500px at -10% 110%, rgba(79,209,197,.07), transparent 55%),
+    var(--bg);
+  color:var(--txt);
+  font-family:"Inter","SF Pro Text","Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;
+  -webkit-font-smoothing:antialiased; overflow:hidden;
+}
+::selection{background:rgba(124,92,255,.35)}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:#262b3c;border-radius:8px;border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-thumb:hover{background:#333a52;border:2px solid transparent;background-clip:content-box}
+button{font-family:inherit;color:inherit;background:none;border:none;cursor:pointer}
+input,textarea{font-family:inherit;color:inherit}
+a{color:var(--acc2)}
+
+/* ── каркас ── */
+.app{display:grid;grid-template-columns:288px 1fr;height:100vh}
+
+/* ── сайдбар ── */
+.side{display:flex;flex-direction:column;background:rgba(16,18,24,.86);
+  border-right:1px solid var(--line);backdrop-filter:blur(10px);min-height:0}
+.brand{display:flex;align-items:center;gap:11px;padding:18px 18px 12px}
+.logo{width:34px;height:34px;flex:none}
+.brand b{font-size:17px;letter-spacing:.2px}
+.brand small{display:block;color:var(--dim);font-size:11.5px;margin-top:1px;letter-spacing:.3px}
+.newbtn{margin:8px 14px 10px;display:flex;align-items:center;gap:9px;justify-content:center;
+  background:linear-gradient(135deg,var(--acc),#5b7dff);color:#fff;border-radius:11px;
+  padding:10px 12px;font-weight:600;font-size:14px;box-shadow:0 6px 22px rgba(124,92,255,.28);
+  transition:transform .12s, box-shadow .12s}
+.newbtn:hover{transform:translateY(-1px);box-shadow:0 8px 26px rgba(124,92,255,.38)}
+.search{margin:2px 14px 8px;display:flex;align-items:center;gap:8px;background:var(--panel);
+  border:1px solid var(--line);border-radius:10px;padding:7px 10px}
+.search input{flex:1;background:none;border:none;outline:none;font-size:13.5px;color:var(--txt)}
+.search input::placeholder{color:var(--dim)}
+.search svg{opacity:.5;flex:none}
+.chats{flex:1;overflow-y:auto;padding:4px 10px 10px;min-height:0}
+.chat-item{position:relative;padding:9px 10px 9px 11px;border-radius:10px;cursor:pointer;
+  border:1px solid transparent;margin-bottom:2px;transition:background .12s}
+.chat-item:hover{background:var(--panel)}
+.chat-item.on{background:var(--acc-soft);border-color:rgba(124,92,255,.25)}
+.chat-item .t{font-size:13.5px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:22px}
+.chat-item .p{font-size:11.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.chat-item .del{position:absolute;right:6px;top:8px;opacity:0;color:var(--dim);padding:2px;border-radius:6px}
+.chat-item:hover .del{opacity:1}
+.chat-item .del:hover{color:var(--bad);background:rgba(255,107,107,.1)}
+.empty-chats{color:var(--dim);font-size:12.5px;text-align:center;padding:30px 10px;line-height:1.5}
+.side-foot{border-top:1px solid var(--line);padding:10px 12px 12px}
+.hw{display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--dim);margin-bottom:10px;line-height:1.45}
+.hw b{color:var(--mut);font-weight:600}
+.nav{display:flex;gap:6px;flex-wrap:wrap}
+.nav button{flex:1 1 calc(33.333% - 6px);min-width:0;display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 4px;
+  border-radius:9px;font-size:11px;color:var(--mut);border:1px solid transparent}
+.nav button:hover{background:var(--panel);color:var(--txt)}
+.nav button.on{background:var(--acc-soft);color:#cfc6ff;border-color:rgba(124,92,255,.25)}
+.nav svg{width:17px;height:17px}
+
+/* ── основная зона ── */
+.main{display:flex;flex-direction:column;min-width:0;min-height:0}
+.top{display:flex;align-items:center;gap:12px;padding:14px 24px;border-bottom:1px solid var(--line);
+  background:rgba(11,12,16,.6);backdrop-filter:blur(8px)}
+.top .title{font-weight:650;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pill{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--mut);
+  border:1px solid var(--line2);border-radius:99px;padding:4px 10px;white-space:nowrap}
+.pill .dot{width:7px;height:7px;border-radius:99px;background:var(--dim)}
+.pill.ok .dot{background:var(--ok);box-shadow:0 0 8px rgba(61,220,151,.7)}
+.pill.bad .dot{background:var(--warn);box-shadow:0 0 8px rgba(255,180,84,.6)}
+/* Внешняя модель: другой цвет, чтобы режим «текст уходит наружу» нельзя
+   было не заметить. Локальный — зелёный, облачный — синий. */
+.pill.remote{color:#9db7ff;border-color:rgba(109,140,255,.45)}
+.pill.remote .dot{background:#6d8cff;box-shadow:0 0 8px rgba(109,140,255,.8)}
+.top .sp{flex:1}
+.iconbtn{padding:7px;border-radius:9px;color:var(--mut);display:grid;place-items:center}
+.iconbtn:hover{background:var(--panel);color:var(--txt)}
+
+/* ── чат ── */
+.stream{flex:1;overflow-y:auto;min-height:0;scroll-behavior:smooth}
+.wrap{max-width:860px;margin:0 auto;padding:26px 24px 12px}
+
+.hero{padding:9vh 20px 24px;text-align:center;max-width:820px;margin:0 auto}
+.hero .mark{width:74px;height:74px;margin:0 auto 18px;filter:drop-shadow(0 8px 30px rgba(124,92,255,.45))}
+.hero h1{font-size:30px;margin:0 0 8px;font-weight:700;letter-spacing:-.4px}
+.hero h1 span{background:linear-gradient(90deg,#a68bff,#4fd1c5);-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{color:var(--mut);margin:0 0 26px;font-size:14.5px;line-height:1.6}
+.cards{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;text-align:left}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:13px 15px;
+  cursor:pointer;transition:border-color .15s, transform .15s, background .15s}
+.card:hover{border-color:rgba(124,92,255,.45);transform:translateY(-1px);background:var(--panel2)}
+.card b{display:block;font-size:13.5px;margin-bottom:3px}
+.card span{font-size:12px;color:var(--dim);line-height:1.45}
+
+.msg{display:flex;gap:13px;padding:15px 0;animation:fadein .18s ease}
+@keyframes fadein{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+.msg .av{width:30px;height:30px;flex:none;border-radius:9px;display:grid;place-items:center;margin-top:2px}
+.msg.user .av{background:linear-gradient(135deg,#2b3350,#1d2236);border:1px solid var(--line2);color:#aab4d4;font-size:12px;font-weight:700}
+.msg.bot .av{background:linear-gradient(135deg,var(--acc),#4f8dff);box-shadow:0 4px 16px rgba(124,92,255,.35)}
+.msg .body{flex:1;min-width:0}
+.msg .who{font-size:12px;font-weight:650;color:var(--mut);margin-bottom:4px;display:flex;align-items:center;gap:8px}
+.msg .who time{color:var(--dim);font-weight:400}
+.content{font-size:14.6px;line-height:1.68;word-wrap:break-word;overflow-wrap:anywhere}
+.content p{margin:0 0 .7em}
+.content pre+p{margin-top:.3em}
+.content p:last-child{margin-bottom:0}
+.content ul,.content ol{margin:.3em 0 .8em;padding-left:1.4em}
+.content li{margin:.18em 0}
+.content h1,.content h2,.content h3,.content h4{margin:1em 0 .45em;line-height:1.3}
+.content h1{font-size:1.35em}.content h2{font-size:1.2em}.content h3{font-size:1.08em}
+.content code{background:#1c2030;border:1px solid var(--line2);border-radius:5px;padding:1px 5px;
+  font-size:.87em;font-family:"JetBrains Mono","SF Mono",Consolas,monospace;color:#c9d4ff}
+.content pre{background:#0d1018;border:1px solid var(--line2);border-radius:11px;margin:.55em 0;overflow:hidden}
+.content pre .hd{display:flex;justify-content:space-between;align-items:center;padding:7px 12px;
+  background:#11141f;border-bottom:1px solid var(--line);font-size:11px;color:var(--dim)}
+.content pre .hd button{font-size:11px;color:var(--mut);padding:2px 8px;border-radius:6px;border:1px solid var(--line2)}
+.content pre .hd button:hover{color:var(--txt);border-color:var(--acc)}
+.content pre code{display:block;background:none;border:none;padding:13px 14px;overflow-x:auto;
+  font-size:12.8px;line-height:1.55;color:#dfe6ff;white-space:pre}
+.content blockquote{border-left:3px solid var(--acc);margin:.5em 0;padding:.2em 0 .2em 14px;color:var(--mut)}
+.content table{border-collapse:collapse;margin:.5em 0;font-size:13.5px;max-width:100%;display:block;overflow-x:auto}
+.content th,.content td{border:1px solid var(--line2);padding:6px 11px;text-align:left}
+.content th{background:var(--panel2);font-weight:600}
+.content a{text-decoration:none;border-bottom:1px dashed rgba(79,209,197,.5)}
+.files-row{display:flex;flex-wrap:wrap;gap:7px;margin:2px 0 9px}
+.chip{display:inline-flex;align-items:center;gap:7px;background:var(--panel);border:1px solid var(--line2);
+  border-radius:9px;padding:5px 10px;font-size:12px;color:var(--mut);max-width:260px}
+.chip .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip .sz{color:var(--dim);font-size:11px}
+.chip svg{flex:none;color:#8f9bb8}
+.artifacts-row{align-items:stretch;margin:4px 0 11px}
+.artifact-card{width:min(100%,520px);min-width:0;overflow:hidden;border:1px solid var(--line2);border-radius:12px;background:rgba(255,255,255,.025)}
+.artifact-head{display:flex;align-items:center;gap:9px;padding:9px 10px}
+.artifact-kind{flex:none;border:1px solid rgba(124,92,255,.25);border-radius:6px;padding:3px 6px;color:#cfc6ff;font-size:9.5px;text-transform:uppercase;letter-spacing:.035em}
+.artifact-info{flex:1;min-width:0}
+.artifact-info b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:620}
+.artifact-info span{display:block;margin-top:2px;color:var(--dim);font-size:10.5px}
+.artifact-controls{display:flex;gap:5px;flex:none}
+.artifact-controls .btn{padding:4px 8px;font-size:10.5px}
+.artifact-thumb{display:block;width:100%;padding:0;border:0;border-top:1px solid var(--line);background:#080a10;cursor:zoom-in;text-align:center}
+.artifact-thumb img{display:block;max-width:100%;max-height:300px;margin:0 auto;object-fit:contain}
+.artifact-audio{display:block;width:calc(100% - 20px);margin:2px 10px 10px}
+.artifact-overlay{position:fixed;inset:0;z-index:80;display:grid;place-items:center;padding:18px;background:rgba(4,5,9,.78);backdrop-filter:blur(7px)}
+.artifact-overlay.hidden{display:none}
+.artifact-dialog{width:min(920px,100%);max-height:min(88vh,820px);display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--line2);border-radius:16px;background:#11131c;box-shadow:var(--shadow)}
+.artifact-dialog-head{display:flex;align-items:center;gap:12px;padding:12px 15px;border-bottom:1px solid var(--line)}
+.artifact-dialog-head b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.artifact-dialog-head .btn{font-size:11px;padding:6px 9px}
+.artifact-dialog-body{min-height:120px;overflow:auto;padding:16px}
+.artifact-text{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:70vh;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:14px;background:#090b11;color:var(--txt);font:12.5px/1.55 ui-monospace,"SF Mono",Consolas,monospace}
+.artifact-large-image{display:block;max-width:100%;max-height:70vh;margin:auto;object-fit:contain}
+.artifact-large-audio{display:block;width:100%;margin:18px auto}
+.artifact-note,.artifact-loading{padding:16px;color:var(--mut);line-height:1.55}
+.artifact-note.error{color:#ffb3b3}
+.stats{font-size:11px;color:var(--dim);margin-top:7px}
+.cursor{display:inline-block;width:8px;height:16px;background:var(--acc);vertical-align:-2px;
+  margin-left:2px;border-radius:2px;animation:blink .9s steps(2) infinite}
+@keyframes blink{50%{opacity:0}}
+.thinking{display:inline-flex;gap:4px;align-items:center;color:var(--dim);font-size:13px;padding:3px 0}
+.thinking i{width:5px;height:5px;border-radius:50%;background:var(--acc);animation:th 1.1s infinite}
+.thinking i:nth-child(2){animation-delay:.15s}.thinking i:nth-child(3){animation-delay:.3s}
+@keyframes th{0%,80%,100%{opacity:.2;transform:translateY(0)}40%{opacity:1;transform:translateY(-3px)}}
+.notready{background:linear-gradient(180deg,rgba(255,180,84,.10),rgba(255,180,84,.03));
+  border:1px solid rgba(255,180,84,.35);border-radius:12px;padding:13px 15px;font-size:13.5px;line-height:1.55}
+.notready b{color:var(--warn)}
+/* вызовы инструментов: как в Arena — компактно и свёрнуто */
+.agent-actions{margin:0 0 9px;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:rgba(255,255,255,.018)}
+.agent-actions>.actions-summary{list-style:none;cursor:pointer;padding:8px 11px;color:var(--muted);font-size:12px;font-weight:650;display:flex;gap:7px;align-items:center}
+.agent-actions>.actions-summary::-webkit-details-marker{display:none}
+.agent-actions>.actions-summary:after{content:'›';margin-left:auto;color:var(--dim);font-size:17px;transform:rotate(0deg);transition:transform .12s}
+.agent-actions[open]>.actions-summary:after{transform:rotate(90deg)}
+.agent-actions>.actions-summary span{color:var(--dim);font-variant-numeric:tabular-nums}
+.actions-body{display:flex;flex-direction:column;gap:4px;padding:0 4px 5px}
+.validation-note{font-size:11px;color:#ffb36b;line-height:1.45;margin-top:6px}
+.tool-label{display:block;color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;margin:5px 0 3px}
+.toolmeta{color:var(--muted);font-size:11px;margin-top:5px}
+.toolbox{margin:0;border:1px solid var(--line);border-radius:10px;padding:0;
+  background:rgba(255,255,255,.025);font-size:13px;line-height:1.45;overflow:hidden}
+.toolbox.pending{border-color:rgba(255,180,84,.45)}
+.toolbox.ok{border-color:rgba(110,231,183,.35)}
+.toolbox.fail{border-color:rgba(248,113,113,.45)}
+.toolbox summary{list-style:none;cursor:pointer;padding:8px 11px}
+.toolbox summary::-webkit-details-marker{display:none}
+.toolbox summary:after{content:'›';margin-left:auto;color:var(--dim);font-size:17px;line-height:12px;transform:rotate(0deg);transition:transform .12s}
+.toolbox[open] summary:after{transform:rotate(90deg)}
+.toolhead{display:flex;align-items:center;gap:8px;font-weight:600}
+.toolspin{color:var(--warn);font-size:11px}
+.toolbox.ok .toolspin{color:#6ee7b7}
+.toolbox.fail .toolspin{color:#f87171}
+.toolname{font-family:ui-monospace,monospace;font-size:11px;opacity:.45;font-weight:400}
+.toolstate{margin-left:auto;color:var(--dim);font-size:11px;font-weight:400}
+.toolbody{padding:0 11px 10px;border-top:1px dashed var(--line)}
+.toolargs{margin-top:7px;opacity:.72;font-size:12px;word-break:break-word}
+.toolargs code{font-family:ui-monospace,monospace;font-size:11.5px;opacity:.95}
+.toolout{margin-top:7px;padding-top:7px;border-top:1px dashed var(--line);
+  font-family:ui-monospace,monospace;font-size:11.5px;white-space:pre-wrap;
+  max-height:190px;overflow:auto;opacity:.8}
+.toolcontrols{display:flex;gap:8px;margin-top:9px}
+.image-job{margin-top:10px;padding:9px;border:1px solid rgba(79,209,197,.3);border-radius:10px;background:rgba(79,209,197,.05)}
+.image-job img{display:block;max-width:100%;max-height:520px;border-radius:8px;background:#050609}
+.image-job .image-wait{color:var(--mut);font-size:12px}
+.ocr-preview{margin:8px 0;padding:9px;border:1px solid var(--line);border-radius:9px;background:rgba(255,255,255,.025);max-height:220px;overflow:auto}
+.ocr-preview pre{white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;margin:0;color:var(--mut)}
+.memnote{font-size:11.5px;color:var(--acc2);padding:3px 0}
+.storage-file{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 11px;margin-top:6px;border:1px solid var(--line);border-radius:9px;background:rgba(255,255,255,.025)}
+.storage-file b{display:block;font-size:12.5px;word-break:break-all}
+.storage-file span{display:block;color:var(--dim);font-size:11px;margin-top:3px}
+.media-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.media-toolbar input,.media-toolbar select{background:var(--panel);border:1px solid var(--line2);border-radius:9px;padding:8px 10px;color:inherit;min-width:170px;outline:none}
+.media-toolbar input:focus,.media-toolbar select:focus{border-color:var(--acc)}
+.media-entry{display:flex;align-items:center;gap:12px;padding:10px 12px;margin-bottom:7px;border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.02)}
+.media-entry .mi{flex:1;min-width:0}
+.media-entry .mi b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.media-entry .mi span{display:block;color:var(--dim);font-size:11px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.media-entry .kind{color:var(--acc2);font-size:16px;flex:none}
+.media-player{margin:12px 0 18px;padding:12px;border:1px solid rgba(124,92,255,.35);border-radius:13px;background:rgba(124,92,255,.06)}
+.media-player video{display:block;width:100%;max-height:480px;border-radius:9px;background:#050609}
+.media-player audio{display:block;width:100%;margin:4px 0 2px}
+.media-player .media-caption{display:flex;justify-content:space-between;gap:10px;margin-top:8px;color:var(--mut);font-size:12px}
+.media-player .media-caption span:last-child{color:var(--dim);white-space:nowrap}
+.registration-card{padding:12px 14px;border:1px solid var(--line);border-radius:11px;margin-bottom:8px;background:rgba(255,255,255,.02)}
+.registration-card .rhead{display:flex;justify-content:space-between;gap:10px;align-items:center}
+.registration-card .rname{font-size:13.5px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.registration-card .rmeta{color:var(--dim);font-size:11.5px;margin-top:4px;line-height:1.5}
+.registration-card .rsteps{color:var(--mut);font-size:11.5px;line-height:1.5;margin:8px 0}
+/* задачи */
+.taskform{display:flex;flex-direction:column;gap:8px}
+.taskform input{background:rgba(255,255,255,.04);border:1px solid var(--line);
+  border-radius:9px;padding:11px 13px;color:inherit;font-size:13px;font-family:inherit}
+.taskform input:focus{outline:none;border-color:var(--accent)}
+.whenhint{font-size:12px;min-height:16px;opacity:.75;padding-left:2px}
+.whenhint.ok{color:var(--accent);opacity:.95}
+.whenhint.bad{color:#f87171;opacity:.95}
+.taskitem{display:flex;align-items:flex-start;gap:12px;padding:12px 14px;
+  border:1px solid var(--line);border-radius:11px;margin-bottom:8px;
+  background:rgba(255,255,255,.02)}
+.taskitem.off{opacity:.45}
+.taskitem .tmain{flex:1;min-width:0}
+.taskitem .ttitle{font-size:13.5px;font-weight:600;margin-bottom:3px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.taskitem .tmeta{font-size:12px;opacity:.65;line-height:1.6}
+.taskitem .tactions{display:flex;gap:6px;flex:none}
+.taskitem .tactions button{background:transparent;border:1px solid var(--line);
+  color:inherit;border-radius:7px;width:28px;height:28px;cursor:pointer;
+  font-size:12px;opacity:.6;transition:.15s}
+.taskitem .tactions button:hover{opacity:1;border-color:var(--accent);color:var(--accent)}
+.jobitem{padding:11px 13px;border:1px solid var(--line);border-radius:10px;margin-bottom:7px;background:rgba(255,255,255,.018)}
+.jobitem .jhead{display:flex;align-items:center;gap:9px;font-size:12.5px}
+.jobitem .jtitle{font-weight:620;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.jobitem .jstate{font-size:11px;color:var(--dim);white-space:nowrap}
+.jobitem .jmeta{font-size:11.5px;color:var(--dim);line-height:1.55;margin-top:4px}
+.jobitem .jerror{font-size:11.5px;color:#f87171;line-height:1.45;margin-top:4px;white-space:pre-wrap;word-break:break-word}
+.jobitem .jactions{display:flex;gap:7px;margin-top:7px}
+.jobitem .jactions .btn{padding:5px 9px;font-size:11px}
+.jobitem.waiting{border-color:rgba(255,180,84,.45)}
+.jobitem.failed{border-color:rgba(248,113,113,.35)}
+.jobitem.succeeded{border-color:rgba(110,231,183,.25)}
+.badge{background:var(--accent);color:#0b0d0f;font-size:10.5px;font-weight:700;
+  border-radius:9px;padding:1px 6px;margin-left:6px}
+.notice{border-left:2px solid var(--accent);padding:9px 12px;margin-bottom:7px;
+  background:rgba(255,255,255,.02);border-radius:0 8px 8px 0;font-size:12.5px}
+.notice .nhead{font-size:11px;opacity:.55;margin-bottom:3px}
+.notice.missed{border-left-color:#f87171}
+.notice .ntext{line-height:1.55;white-space:pre-wrap;max-height:120px;overflow:hidden}
+
+/* переключатель */
+.switch{position:relative;display:inline-block;width:44px;height:25px;flex:none;cursor:pointer}
+.switch input{opacity:0;width:0;height:0}
+.switch span{position:absolute;inset:0;background:rgba(255,255,255,.10);border:1px solid var(--line);
+  border-radius:25px;transition:.18s}
+.switch span::before{content:"";position:absolute;width:17px;height:17px;left:3px;top:3px;
+  background:rgba(255,255,255,.55);border-radius:50%;transition:.18s}
+.switch input:checked + span{background:var(--accent);border-color:var(--accent)}
+.switch input:checked + span::before{transform:translateX(19px);background:#0b0d0f}
+
+/* память */
+.memlist{margin:10px 0 12px}
+.memitem{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:8px 11px;border:1px solid var(--line);border-radius:9px;margin-bottom:6px;
+  font-size:13px;background:rgba(255,255,255,.02)}
+.memitem span{flex:1;line-height:1.45}
+.memitem button{background:transparent;border:1px solid var(--line);color:inherit;
+  border-radius:7px;width:26px;height:26px;cursor:pointer;opacity:.55;font-size:12px;
+  flex:none;transition:.15s}
+.memitem button:hover{opacity:1;border-color:var(--accent);color:var(--accent)}
+.memadd{display:flex;gap:8px}
+.memadd input{flex:1;background:rgba(255,255,255,.04);border:1px solid var(--line);
+  border-radius:9px;padding:10px 12px;color:inherit;font-size:13px;font-family:inherit}
+.memadd input:focus{outline:none;border-color:var(--accent)}
+.mempreview{background:rgba(0,0,0,.22);border:1px solid var(--line);border-radius:10px;
+  padding:12px 14px;font-family:ui-monospace,monospace;font-size:11.5px;
+  line-height:1.6;white-space:pre-wrap;max-height:260px;overflow:auto;opacity:.85}
+.memnote{font-size:12px;color:var(--accent);opacity:.85;margin:6px 0 2px;padding-left:2px}
+.muted{opacity:.5;font-size:13px}
+
+.notready button{margin-top:9px;background:var(--warn);color:#241a06;font-weight:650;
+  border-radius:8px;padding:7px 13px;font-size:12.5px}
+.msg-actions{display:flex;gap:4px;margin-top:6px;opacity:0;transition:opacity .12s}
+.msg:hover .msg-actions{opacity:1}
+.msg-actions button{font-size:11.5px;color:var(--dim);padding:3px 8px;border-radius:6px;display:inline-flex;gap:5px;align-items:center}
+.msg-actions button:hover{background:var(--panel);color:var(--txt)}
+
+/* остановка генерации */
+.stopbtn{position:sticky;bottom:8px;display:flex;justify-content:center;pointer-events:none;z-index:5;height:0}
+.stopbtn button{pointer-events:auto;transform:translateY(-46px);background:var(--panel2);
+  border:1px solid var(--line2);border-radius:99px;padding:7px 16px;font-size:12.5px;color:var(--mut);
+  box-shadow:var(--shadow);display:flex;gap:7px;align-items:center}
+.stopbtn button:hover{color:var(--txt);border-color:var(--bad)}
+
+/* ── композер ── */
+.composer-zone{padding:10px 24px 18px;background:linear-gradient(180deg,transparent,rgba(11,12,16,.85) 40%)}
+.composer{max-width:860px;margin:0 auto;background:var(--panel);border:1px solid var(--line2);
+  border-radius:17px;padding:10px 10px 9px;box-shadow:var(--shadow);transition:border-color .15s}
+.composer.drag{border-color:var(--acc2);box-shadow:0 0 0 3px rgba(79,209,197,.12),var(--shadow)}
+.composer:focus-within{border-color:rgba(124,92,255,.55)}
+.attachments{display:flex;flex-wrap:wrap;gap:7px;padding:2px 4px 8px}
+.attachments:empty{display:none}
+.att{display:flex;align-items:center;gap:8px;background:var(--panel2);border:1px solid var(--line2);
+  border-radius:9px;padding:5px 8px 5px 10px;font-size:12px;max-width:280px}
+.att .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.att .sz{color:var(--dim);font-size:10.5px}
+.att .att-ocr{padding:2px 5px;border:1px solid rgba(79,209,197,.35);border-radius:5px;color:var(--acc2);font-size:10px;background:rgba(79,209,197,.06);cursor:pointer}
+.att .att-ocr:hover{background:rgba(79,209,197,.14)}
+.att .x{color:var(--dim);padding:1px;border-radius:5px}
+.att .x:hover{color:var(--bad)}
+.inputrow{display:flex;align-items:flex-end;gap:6px}
+#input{flex:1;background:none;border:none;outline:none;resize:none;color:var(--txt);
+  font-size:14.6px;line-height:1.55;padding:8px 8px 6px;max-height:210px;min-height:24px}
+#input::placeholder{color:var(--dim)}
+.send{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:none;
+  background:linear-gradient(135deg,var(--acc),#4f8dff);color:#fff;transition:transform .12s, opacity .12s;
+  box-shadow:0 4px 16px rgba(124,92,255,.3)}
+.send:hover{transform:translateY(-1px)}
+.send:disabled{opacity:.35;cursor:default;transform:none;box-shadow:none}
+.hint{display:flex;justify-content:space-between;max-width:860px;margin:7px auto 0;
+  font-size:11px;color:var(--dim);padding:0 6px}
+.hint kbd{background:var(--panel);border:1px solid var(--line2);border-radius:5px;padding:1px 5px;font-size:10px;font-family:inherit}
+.progress-line{height:2px;border-radius:2px;background:linear-gradient(90deg,var(--acc),var(--acc2));
+  width:0%;transition:width .4s;margin:0 24px}
+
+/* ── панели (модели/настройки) ── */
+/* список Wi-Fi-сетей: строка = сеть + кнопка подключения */
+.netrow{display:flex;align-items:center;gap:14px;padding:12px 14px;border:1px solid var(--line);
+  border-radius:12px;margin-bottom:8px;background:rgba(255,255,255,.02);cursor:pointer;
+  transition:border-color .15s,background .15s}
+.netrow:hover{border-color:rgba(124,92,255,.5);background:rgba(124,92,255,.06)}
+.netrow .nmain{flex:1;min-width:0}
+.netrow .nm{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.netrow .nmeta{font-size:12px;color:var(--mut);margin-top:2px}
+.netrow .btn{padding:7px 14px;font-size:12.5px;white-space:nowrap}
+
+/* экран приёма файла */
+.pickoverlay{position:fixed;inset:0;z-index:60;display:grid;place-items:center;
+  background:rgba(4,5,9,.72);backdrop-filter:blur(6px);padding:24px}
+.pickoverlay.hidden{display:none}
+.pickcard{width:min(520px,100%);text-align:center;padding:34px 26px;border-radius:20px;
+  border:1px dashed rgba(124,92,255,.45);background:rgba(16,18,26,.96);
+  transition:border-color .15s,background .15s}
+.pickcard.over{border-color:rgba(124,92,255,.95);background:rgba(30,26,56,.97)}
+.panelview{flex:1;overflow-y:auto;min-height:0}
+.panel-wrap{max-width:880px;margin:0 auto;padding:30px 24px 40px}
+.panel-wrap h2{font-size:21px;margin:0 0 4px;letter-spacing:-.2px}
+.panel-wrap .sub{color:var(--mut);font-size:13.5px;margin:0 0 22px;line-height:1.6}
+.sec{margin-top:28px}
+.sec h3{font-size:13px;text-transform:uppercase;letter-spacing:.7px;color:var(--dim);margin:0 0 11px;font-weight:650}
+
+.mcard{display:flex;gap:15px;align-items:flex-start;background:var(--panel);border:1px solid var(--line);
+  border-radius:14px;padding:15px 17px;margin-bottom:10px;transition:border-color .15s}
+.mcard:hover{border-color:var(--line2)}
+.mcard.active{border-color:rgba(61,220,151,.5);background:linear-gradient(180deg,rgba(61,220,151,.06),var(--panel))}
+.mcard .mi{width:40px;height:40px;border-radius:11px;background:var(--panel2);border:1px solid var(--line2);
+  display:grid;place-items:center;flex:none;color:#9aa7ff}
+.mcard .mm{flex:1;min-width:0}
+.mcard .nm{font-weight:650;font-size:14.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mcard .ds{color:var(--mut);font-size:12.8px;margin-top:3px;line-height:1.5}
+.mcard .meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}
+.tag{font-size:10.5px;border:1px solid var(--line2);border-radius:99px;padding:2px 8px;color:var(--dim)}
+.tag.rec{color:#9ff0cd;border-color:rgba(61,220,151,.4);background:rgba(61,220,151,.08)}
+.tag.on{color:#cfc6ff;border-color:rgba(124,92,255,.5);background:var(--acc-soft)}
+.tag.no{color:#ffc2c2;border-color:rgba(255,107,107,.35)}
+.mact{display:flex;flex-direction:column;gap:6px;align-items:flex-end;flex:none;min-width:120px}
+.btn{border-radius:9px;padding:8px 13px;font-size:12.5px;font-weight:600;border:1px solid var(--line2);
+  color:var(--mut);transition:all .12s;white-space:nowrap}
+.btn:hover{border-color:var(--acc);color:var(--txt)}
+.btn.primary{background:linear-gradient(135deg,var(--acc),#5b7dff);border:none;color:#fff;
+  box-shadow:0 4px 14px rgba(124,92,255,.3)}
+.btn.primary:hover{transform:translateY(-1px)}
+.btn.danger:hover{border-color:var(--bad);color:var(--bad)}
+.btn.green{background:rgba(61,220,151,.12);border-color:rgba(61,220,151,.45);color:var(--ok)}
+.btn.sm{padding:5px 10px;font-size:11.5px}
+.btn:disabled{opacity:.4;cursor:default;transform:none}
+.dlbar{margin-top:9px}
+.dlbar .tr{height:6px;background:var(--panel2);border-radius:99px;overflow:hidden;border:1px solid var(--line)}
+.dlbar .fi{height:100%;background:linear-gradient(90deg,var(--acc),var(--acc2));width:0;
+  border-radius:99px;transition:width .35s}
+.dlbar .in{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);margin-top:5px}
+
+.setting{display:flex;align-items:center;gap:16px;padding:13px 16px;background:var(--panel);
+  border:1px solid var(--line);border-radius:12px;margin-bottom:8px}
+.setting .lab{flex:1}
+.setting .lab b{display:block;font-size:13.5px;font-weight:600}
+.setting .lab span{font-size:12px;color:var(--dim);line-height:1.4}
+/* Многострочный блок: .setting — это flex-СТРОКА, и вложенный блок в нём
+   сжимался в узкую колонку (текст шёл «лестницей»). Здесь — обычная колонка. */
+.setting.stack{display:block}
+.setting.stack .lab b{font-size:14px;margin-bottom:4px}
+.setting.stack .lab span{display:block;margin-bottom:6px}
+.setting input[type=range]{width:190px;accent-color:var(--acc)}
+.setting .val{width:52px;text-align:right;font-size:12.5px;color:var(--mut);font-variant-numeric:tabular-nums}
+.setting select,.setting input[type=number],.setting.stack input[type=text],.setting.stack input:not([type]){background:var(--panel2);border:1px solid var(--line2);
+  border-radius:8px;padding:9px 10px;font-size:13px;outline:none;color:inherit;width:100%;margin-top:7px}
+textarea.sp{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:12px;
+  padding:13px 15px;font-size:13.5px;line-height:1.6;min-height:130px;resize:vertical;outline:none}
+
+.readybox{border-radius:14px;padding:16px 18px;display:flex;gap:14px;align-items:center;margin-bottom:22px;border:1px solid}
+.readybox.ok{border-color:rgba(61,220,151,.4);background:linear-gradient(180deg,rgba(61,220,151,.09),rgba(61,220,151,.02))}
+.readybox.no{border-color:rgba(255,180,84,.4);background:linear-gradient(180deg,rgba(255,180,84,.09),rgba(255,180,84,.02))}
+.readybox .ic{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:none}
+.readybox.ok .ic{background:rgba(61,220,151,.15);color:var(--ok)}
+.readybox.no .ic{background:rgba(255,180,84,.15);color:var(--warn)}
+.readybox b{display:block;font-size:13.8px;margin-bottom:2px}
+.readybox span{font-size:12.5px;color:var(--mut);line-height:1.5}
+
+.statgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:9px;margin-bottom:6px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:13px 15px}
+.stat .v{font-size:18px;font-weight:700;letter-spacing:-.3px}
+.stat .k{font-size:11px;color:var(--dim);margin-top:2px}
+
+.toast{position:fixed;bottom:104px;left:50%;transform:translate(-50%,20px);background:#1d2233;
+  border:1px solid var(--line2);border-radius:11px;padding:10px 17px;font-size:13px;box-shadow:var(--shadow);
+  opacity:0;pointer-events:none;transition:all .22s;z-index:99;max-width:90vw}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.err{border-color:rgba(255,107,107,.5);color:#ffb3b3}
+.toast.ok{border-color:rgba(61,220,151,.45);color:#a9f4d4}
+
+.hidden{display:none!important}
+.closeX{display:none;margin-left:auto}
+@media (max-width:900px){
+  .app{grid-template-columns:1fr}
+  #modelPill{display:none}
+  .top{padding:12px 14px;gap:8px}
+  .wrap{padding:18px 14px 8px}
+  .composer-zone{padding:8px 12px 12px}
+  .hero{padding:4vh 6px 16px}
+  .hero h1{font-size:25px}
+  .hint span:last-child{display:none}
+  .hint{font-size:10.5px;line-height:1.5}
+  .msg .av{width:26px;height:26px}
+  .side{position:fixed;inset:0 auto 0 0;width:288px;z-index:40;transform:translateX(-100%);transition:transform .2s}
+  .side.open{transform:none;box-shadow:0 0 60px rgba(0,0,0,.6)}
+  .burger{display:grid!important}
+  .closeX{display:grid}
+  .scrim.on{display:block}
+  .cards{grid-template-columns:1fr}
+  .statgrid{grid-template-columns:repeat(2,1fr)}
+}
+.burger{display:none}
+.scrim{display:none;position:fixed;inset:0;background:rgba(4,5,9,.55);z-index:39;backdrop-filter:blur(2px)}
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- ═ САЙДБАР ═ -->
+  <aside class="side" id="side">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 64 64" fill="none">
+        <defs><linearGradient id="lg" x1="0" y1="0" x2="64" y2="64">
+          <stop stop-color="#9a7bff"/><stop offset="1" stop-color="#3ecfbf"/></linearGradient></defs>
+        <path d="M32 4l5.2 19.4L56 32l-18.8 8.6L32 60l-5.2-19.4L8 32l18.8-8.6L32 4z" fill="url(#lg)"/>
+        <circle cx="32" cy="32" r="7" fill="#0b0c10"/>
+        <circle cx="32" cy="32" r="3.4" fill="url(#lg)"/>
+      </svg>
+      <div><b>SparkOS</b><small>локальная ИИ-система</small></div>
+      <button class="closeX iconbtn" data-onclick="App.toggleSide" data-args="[false]" title="Закрыть">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <button class="newbtn" data-onclick="App.newChat" data-args="[]">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      Новый чат
+    </button>
+    <div class="search">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      <input id="q" placeholder="Поиск по чатам…" data-oninput="App.filterChats" data-args="[{&quot;$sparkos&quot;:&quot;value&quot;}]">
+    </div>
+    <div class="chats" id="chatlist"></div>
+    <div class="side-foot">
+      <div class="hw" id="hwline"></div>
+      <div class="nav">
+        <button id="nav-chat" class="on" data-onclick="App.view" data-args="[&quot;chat&quot;]">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.6 9.6 0 0 1-3.6-.7L3 21l1.8-5.3A8.2 8.2 0 0 1 4 11.5a8.4 8.4 0 0 1 9-8.4 8.4 8.4 0 0 1 8 8.4z"/></svg>
+          Чат</button>
+        <button id="nav-net" data-onclick="App.view" data-args="[&quot;net&quot;]">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5a9 9 0 0 1 14 0"/><path d="M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1.2"/><path d="M2 9a14 14 0 0 1 20 0"/></svg>
+          Сеть<span id="netAlert" class="badge hidden">!</span></button>
+        <button id="nav-models" data-onclick="App.view" data-args="[&quot;models&quot;]">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg>
+          Модели</button>
+        <button id="nav-media" data-onclick="App.view" data-args="[&quot;media&quot;]">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h4l2 2h7A2.5 2.5 0 0 1 21 9.5v8A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5z"/><path d="M10 12.5l4 2.5-4 2.5z"/></svg>
+          Медиа</button>
+        <button id="nav-sites" data-onclick="App.view" data-args="[&quot;sites&quot;]">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+          Сайты</button>
+        <button id="nav-memory" data-onclick="App.view" data-args="[&quot;memory&quot;]">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a5 5 0 0 0-5 5v1a4 4 0 0 0 0 8v1a5 5 0 0 0 10 0v-1a4 4 0 0 0 0-8V7a5 5 0 0 0-5-5z"/><path d="M12 6v12"/></svg>
+          Память</button>
+        <button id="nav-tasks" data-onclick="App.view" data-args="[&quot;tasks&quot;]">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg>
+          Задачи<span id="taskBadge" class="badge hidden">0</span></button>
+        <button id="nav-settings" data-onclick="App.view" data-args="[&quot;settings&quot;]">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5h0a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9h0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.5 1z"/></svg>
+          Настройки</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ═ ОСНОВНАЯ ЗОНА ═ -->
+  <main class="main">
+    <header class="top">
+      <button class="iconbtn burger" data-onclick="App.toggleSide" data-args="[]">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+      </button>
+      <div class="title" id="topTitle">Новый чат</div>
+      <div class="sp"></div>
+      <div class="pill" id="modelPill"><span class="dot"></span><span id="modelPillTxt">модель не выбрана</span></div>
+      <button class="iconbtn" title="Экспорт чата в Markdown" data-onclick="App.exportChat" data-args="[]">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>
+      </button>
+      <button class="iconbtn" title="Удалить этот чат" data-onclick="App.deleteCurrent" data-args="[]">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M6 6l1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14"/></svg>
+      </button>
+    </header>
+
+    <!-- ── вид: ЧАТ ── -->
+    <div class="stream" id="stream">
+      <div class="wrap" id="messages"></div>
+      <div id="heroHolder"></div>
+    </div>
+    <div class="stopbtn hidden" id="stopWrap"><button data-onclick="App.stop" data-args="[]">
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+      Остановить</button></div>
+
+    <div class="composer-zone" id="composerZone">
+      <div class="composer" id="composer">
+        <div class="attachments" id="atts"></div>
+        <div class="ocr-preview hidden" id="ocrPreview"><div style="display:flex;justify-content:space-between;gap:8px;align-items:center;margin-bottom:6px"><b id="ocrPreviewTitle">OCR</b><button class="btn sm" data-onclick="App.closeOcrPreview" data-args="[]">Закрыть</button></div><pre id="ocrPreviewText"></pre></div>
+        <div class="inputrow">
+          <button class="iconbtn" title="Прикрепить файл" data-onclick="App.openFilePicker" data-args="[]">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+          </button>
+          <input type="file" id="fileinput" multiple hidden data-onchange="App.pickFiles" data-args="[{&quot;$sparkos&quot;:&quot;files&quot;}]" data-clear="value">
+          <textarea id="input" rows="1" placeholder="Сообщение, вопрос или файл…"></textarea>
+          <button class="send" id="sendBtn" data-onclick="App.send" data-args="[]" title="Отправить (Enter)">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="hint"><span><kbd>Enter</kbd> — отправить · <kbd>Shift+Enter</kbd> — новая строка · файл можно перетащить в окно</span><span id="hintRight">SparkOS · всё локально</span></div>
+    </div>
+
+    <!-- ── вид: СЕТЬ ── -->
+    <div class="panelview hidden" id="view-net">
+      <div class="panel-wrap">
+        <h2>Сеть</h2>
+        <p class="sub">SparkOS работает без интернета, но он нужен, чтобы скачать модель
+        и пользоваться поиском. Здесь же настраивается Wi-Fi и подключение телефона по USB.</p>
+
+        <div id="netStatusBox"></div>
+
+        <div class="sec">
+          <h3>Wi-Fi</h3>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+            <button class="btn" id="wifiToggle" data-onclick="App.toggleWifi" data-args="[]">Включить Wi-Fi</button>
+            <button class="btn" data-onclick="App.scanWifi" data-args="[]">Обновить список сетей</button>
+            <span id="wifiHint" class="sub" style="margin:0"></span>
+          </div>
+          <div id="wifiList"></div>
+        </div>
+
+        <div class="sec">
+          <h3>Телефон по USB (раздача интернета)</h3>
+          <div class="sub" style="line-height:1.7">
+            1. Подключите телефон кабелем к компьютеру.<br>
+            2. На телефоне: <b>Настройки → Точка доступа → USB-модем</b> (в разных
+            прошивках называется «USB tethering» или «Раздача по USB»).<br>
+            3. Через несколько секунд здесь появится подключение — обновите страницу
+            кнопкой ниже. Настраивать в SparkOS ничего не нужно.<br>
+            <span style="opacity:.7">Если не появилось: проверьте, что кабель передаёт данные
+            (не «только зарядка»), и что на телефоне включена мобильная передача данных.</span>
+          </div>
+          <div style="margin-top:12px"><button class="btn" data-onclick="App.refreshNet" data-args="[]">Проверить подключение</button></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── вид: МОДЕЛИ ── -->
+    <div class="panelview hidden" id="view-models">
+      <div class="panel-wrap">
+        <h2>Модели</h2>
+        <p class="sub">Мозг SparkOS. Скачивается один раз и работает полностью на этом компьютере — без интернета и подписок.</p>
+        <div id="readyBox"></div>
+        <div class="sec"><h3>Каталог</h3><div id="modelList"></div></div>
+        <div class="sec">
+          <h3>Своя модель</h3>
+          <div class="setting">
+            <div class="lab"><b>Своя модель (.gguf)</b>
+              <span>Скачайте любой файл <b>.gguf</b> на этот компьютер и загрузите его сюда —
+              SparkOS положит его в библиотеку и предложит выбрать. Это работает,
+              даже когда нужной модели нет в каталоге.</span></div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px">
+              <button class="btn primary" data-onclick="App.uploadModel" data-args="[]">Загрузить .gguf-файл</button>
+              <progress id="modelUpProg" max="100" value="0" style="width:220px;display:none"></progress>
+              <span id="modelUpTxt" class="sub" style="margin:0"></span>
+            </div>
+            <input type="file" id="modelfile" accept=".gguf" hidden data-onchange="App.uploadModelFile" data-args="[{&quot;$sparkos&quot;:&quot;element&quot;}]" data-clear="value">
+          </div>
+          <div class="setting">
+            <div class="lab"><b>Указать путь вручную</b>
+              <span>Если файл уже лежит на диске — впишите полный путь, SparkOS скопирует его в библиотеку.</span></div>
+            <input id="importPath" placeholder="/путь/к/модель.gguf" style="width:260px">
+            <button class="btn" data-onclick="App.importModel" data-args="[]">Добавить</button>
+          </div>
+          <div class="setting stack">
+            <div class="lab"><b>Модель на флешке или внешнем диске</b>
+              <span>Сначала подключите накопитель. SparkOS ищет .gguf только на безопасных точках /media, /run/media и /mnt. Если раздел виден, но не подключён, кнопка «Подключить» попросит явное подтверждение; форматирования и разметки нет.</span></div>
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px">
+              <button class="btn" data-onclick="App.scanModelStorage" data-args="[]">Найти на подключённых накопителях</button>
+              <span id="modelStorageHint" class="sub" style="margin:0"></span>
+            </div>
+            <div id="modelStorage" style="margin-top:8px"></div>
+          </div>
+          <div class="setting">
+            <div class="lab"><b>Хранилище моделей</b>
+              <span id="modelsPath">—</span></div>
+          </div>
+        </div>
+
+        <div class="sec"><h3>Генерация изображений</h3>
+          <p class="sub">SparkOS выбирает только backend, который реально прошёл проверку
+            runtime, формата модели и ресурсов машины. Локальная модель не отправляет
+            prompt наружу. Тяжёлые модели и внешние API требуют отдельного approval.</p>
+          <div id="imagegenStatus" class="setting stack"><div class="muted">Проверяю доступность…</div></div>
+          <div class="setting stack">
+            <div class="lab"><b>Создать изображение</b><span>Запрос попадёт в долговечную очередь; результат сохранится и появится в чате после verifier.</span></div>
+            <textarea id="imagePrompt" rows="3" placeholder="Например: уютная библиотека на космическом корабле, мягкий свет…"></textarea>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <select id="imageBackend" data-onchange="App.saveImageBackend" data-args="[{&quot;$sparkos&quot;:&quot;value&quot;}]" aria-label="Image backend"><option value="auto">Авто: локальный, затем явно включённый внешний</option><option value="local">Только локальный</option><option value="remote">Только внешний</option></select>
+              <button class="btn primary" id="imageQueueBtn" data-onclick="App.queueImage" data-args="[]">Поставить в очередь</button>
+            </div>
+          </div>
+          <div class="setting stack">
+            <div class="lab"><b>Внешний image API</b><span>По умолчанию выключен. При включении prompt уйдёт на указанный HTTPS-сервер; API-key хранится локально и не показывается.</span></div>
+            <input id="imageRemoteUrl" placeholder="https://image.example/v1">
+            <input id="imageRemoteModel" placeholder="Название image-модели">
+            <input id="imageRemoteKey" type="password" placeholder="API key (останется локально)">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <label class="switch"><input type="checkbox" id="imageRemoteEnabled"><span></span></label><span class="sub">включить после явного подтверждения</span>
+              <button class="btn" data-onclick="App.saveImageRemote" data-args="[]">Сохранить image API</button>
+            </div>
+            <div id="imageRemoteHint" class="sub"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── вид: ФАЙЛЫ И ВИДЕО ── -->
+    <div class="panelview hidden" id="view-media">
+      <div class="panel-wrap">
+        <h2>Файлы и видео</h2>
+        <p class="sub">SparkOS показывает только разрешённые папки с видео и уже подключённые
+          съёмные накопители. Системные каталоги и произвольные пути не сканируются.</p>
+        <div class="media-toolbar">
+          <select id="mediaRoot" data-onchange="App.changeMediaRoot" data-args="[{&quot;$sparkos&quot;:&quot;value&quot;}]">
+            <option value="">Корень хранилища</option>
+          </select>
+          <button class="btn" data-onclick="App.loadMedia" data-args="[]">Обновить</button>
+          <input id="mediaQuery" placeholder="Название фильма или видео…"
+                 data-onkeydown="App.searchMedia" data-args="[]" data-if="enter">
+          <button class="btn primary" data-onclick="App.searchMedia" data-args="[]">Найти видео</button>
+        </div>
+        <div id="mediaHint" class="sub" style="margin-bottom:10px"></div>
+        <div id="mediaPlayer"></div>
+        <div id="mediaPath" class="sub" style="margin-bottom:8px"></div>
+        <div id="mediaList"><div class="muted">Нажмите «Обновить».</div></div>
+
+        <div class="sec">
+          <h3>Онлайн-источники</h3>
+          <p class="sub">Ищем только известные HTTPS-сервисы и каталоги. Доступность
+            фильма зависит от страны и подписки. Случайные сайты не открываются.</p>
+          <div class="media-toolbar">
+            <input id="mediaOnlineQuery" placeholder="Например, Интерстеллар (2014)…"
+                   data-onkeydown="App.searchOnlineMedia" data-args="[]" data-if="enter">
+            <button class="btn" data-onclick="App.searchOnlineMedia" data-args="[]">Найти официальные источники</button>
+          </div>
+          <div id="mediaOnlineHint" class="sub" style="margin-bottom:8px"></div>
+          <div id="mediaOnlineList"></div>
+        </div>
+
+        <div class="sec">
+          <h3>Музыка</h3>
+          <p class="sub">Ищем MP3, FLAC, WAV, OGG, Opus и другие распространённые
+            аудиоформаты только в разрешённых папках и уже подключённых накопителях.</p>
+          <div class="media-toolbar">
+            <select id="musicRoot" data-onchange="App.changeMusicRoot" data-args="[{&quot;$sparkos&quot;:&quot;value&quot;}]">
+              <option value="">Корень музыкального хранилища</option>
+            </select>
+            <button class="btn" data-onclick="App.loadMusic" data-args="[]">Обновить</button>
+            <input id="musicQuery" placeholder="Название трека или исполнителя…"
+                   data-onkeydown="App.searchMusic" data-args="[]" data-if="enter">
+            <button class="btn primary" data-onclick="App.searchMusic" data-args="[]">Найти музыку</button>
+          </div>
+          <div id="musicHint" class="sub" style="margin-bottom:10px"></div>
+          <div id="musicPlayer"></div>
+          <div id="musicPath" class="sub" style="margin-bottom:8px"></div>
+          <div id="musicList"><div class="muted">Нажмите «Обновить».</div></div>
+          <div style="margin-top:16px">
+            <h4 style="margin:0 0 8px">Официальные online-источники</h4>
+            <p class="sub">Открываются только официальные HTTPS-сервисы после
+              отдельного подтверждения. SparkOS не скачивает треки и не обходит DRM.</p>
+            <div class="media-toolbar">
+              <input id="musicOnlineQuery" placeholder="Например, Debussy Clair de lune…"
+                     data-onkeydown="App.searchOnlineMusic" data-args="[]" data-if="enter">
+              <button class="btn" data-onclick="App.searchOnlineMusic" data-args="[]">Найти официальные источники</button>
+            </div>
+            <div id="musicOnlineHint" class="sub" style="margin-bottom:8px"></div>
+            <div id="musicOnlineList"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── вид: САЙТЫ И РЕГИСТРАЦИЯ ── -->
+    <div class="panelview hidden" id="view-sites">
+      <div class="panel-wrap">
+        <h2>Сайты и регистрация</h2>
+        <p class="sub">SparkOS может подготовить регистрацию на внешней площадке,
+          но не принимает и не хранит пароли, CAPTCHA, коды подтверждения,
+          документы или платёжные данные. Финальную отправку выполняете вы.</p>
+
+        <div class="sec"><h3>Новый черновик</h3>
+          <div class="setting stack">
+            <div class="lab"><b>Официальный HTTPS-адрес</b>
+              <span>Например: https://example.com/register. Локальные адреса,
+                raw IP и HTTP не разрешаются.</span></div>
+            <input id="registrationUrl" placeholder="https://площадка.example/register">
+            <input id="registrationSite" placeholder="Название площадки (необязательно)">
+            <input id="registrationName" placeholder="Отображаемое имя (не пароль)">
+            <button class="btn primary" data-onclick="App.createRegistration" data-args="[]">Создать черновик</button>
+          </div>
+        </div>
+
+        <div class="sec"><h3>Черновики</h3><div id="registrationList"><div class="muted">…</div></div></div>
+      </div>
+    </div>
+
+    <!-- ── вид: НАСТРОЙКИ ── -->
+    <div class="panelview hidden" id="view-tasks">
+      <div class="panel-wrap">
+        <h2>Задачи по расписанию</h2>
+        <p class="sub">Система выполнит их сама, пока этот компьютер включён.
+          Если он был выключен — задача не «выполнится задним числом», а честно
+          отметится как пропущенная.</p>
+
+        <div class="sec"><h3>Новая задача</h3>
+          <div class="taskform">
+            <input id="taskPrompt" placeholder="Что сделать: например, «проверь новые документы в рабочей папке»">
+            <input id="taskWhen" placeholder="Когда: «каждый день в 9:00», «каждые 30 минут»"
+                   data-oninput="App.previewWhen" data-args="[]">
+            <div id="whenHint" class="whenhint"></div>
+            <button class="btn primary" data-onclick="App.addSchedule" data-args="[]">Создать задачу</button>
+          </div>
+        </div>
+
+        <div class="sec"><h3>Что запланировано</h3>
+          <div id="taskList"><div class="muted">…</div></div>
+        </div>
+
+        <div class="sec"><h3>Очередь запусков</h3>
+          <p class="sub" style="margin-bottom:8px">Каждый запуск сохраняется на диске. После перезапуска прерванные запуски
+            возвращаются в очередь, а ожидающие подтверждения остаются на паузе;
+            опасные действия не подтверждаются автоматически.</p>
+          <div id="jobList"><div class="muted">…</div></div>
+        </div>
+
+        <div class="sec"><h3>Что уже случилось</h3>
+          <p class="sub" style="margin-bottom:8px">Результаты выполненных задач.</p>
+          <div id="taskResults"><div class="muted">Пока ничего.</div></div>
+          <button class="btn" style="margin-top:10px" data-onclick="App.clearNotices" data-args="[]">Очистить</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panelview hidden" id="view-memory">
+      <div class="panel-wrap">
+        <h2>Память</h2>
+        <p class="sub">Что система помнит между разговорами. Всё лежит в открытых
+          файлах — можно править и удалять руками.</p>
+
+        <div class="sec"><h3>Что я знаю</h3>
+          <div id="memFacts" class="memlist"><div class="muted">…</div></div>
+          <div class="memadd">
+            <input id="memNew" placeholder="Например: меня зовут Алексей, живу в Амстердаме">
+            <button class="btn" data-onclick="App.addMemory" data-args="[]">Запомнить</button>
+          </div>
+        </div>
+
+        <div class="sec"><h3>Задачи</h3>
+          <div id="memTasks" class="memlist"><div class="muted">…</div></div>
+          <div class="memadd">
+            <input id="memTask" placeholder="Что нужно сделать">
+            <button class="btn" data-onclick="App.addTask" data-args="[]">Добавить</button>
+          </div>
+        </div>
+
+        <div class="sec"><h3>Что уходит в модель</h3>
+          <p class="sub" style="margin-bottom:8px">Ровно этот текст система вставляет
+            в начало каждого разговора. Не больше
+            <span id="memChars">0</span> символов.</p>
+          <pre id="memPreview" class="mempreview">…</pre>
+        </div>
+
+        <div class="sec"><h3>Файлы</h3>
+          <div id="memFiles" class="muted" style="font-size:12.5px;line-height:1.9"></div>
+          <button class="btn danger" style="margin-top:12px" data-onclick="App.clearMemory" data-args="[]">
+            Очистить память</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panelview hidden" id="view-settings">
+      <div class="panel-wrap">
+        <h2>Настройки</h2>
+        <p class="sub">Всё хранится в <code style="font-size:12px">~/.sparkos</code> на этом компьютере. Ни одного байта наружу.</p>
+        <div class="statgrid" id="hwgrid"></div>
+
+        <div class="sec"><h3>Генерация</h3>
+          <div class="setting">
+            <div class="lab"><b>Режим работы</b><span>В режиме «Агент» Spark может читать файлы, пользоваться железом и выполнять разрешённые действия. В режиме «Чат» он только отвечает словами.</span></div>
+            <select id="agentMode" data-onchange="App.saveSettings" data-args="[&quot;agent_mode&quot;,{&quot;$sparkos&quot;:&quot;value&quot;}]">
+              <option value="agent">Агент</option>
+              <option value="chat">Обычный чат</option>
+            </select>
+          </div>
+          <div class="setting">
+            <div class="lab"><b>Уровень доступа агента</b><span>Права проверяются программой. «Работать» нужно для файлов и документов, «Хозяйничать» — для интернета и управления, «Система с подтверждением» — для сервисов, пакетов, драйверных настроек и правок SparkOS. Критические действия всегда покажутся отдельной кнопкой подтверждения.</span></div>
+            <select id="accessLevel" data-onchange="App.saveSettings" data-args="[&quot;access_level&quot;,{&quot;$sparkos&quot;:&quot;value&quot;}]">
+              <option value="read">Читать</option>
+              <option value="work">Работать</option>
+              <option value="admin">Хозяйничать</option>
+              <option value="system">Система с подтверждением</option>
+            </select>
+          </div>
+          <div class="setting stack">
+            <div class="lab"><b>Обслуживание системы</b>
+              <span>SparkOS — дом для ИИ: он сам следит за памятью, местом на диске
+              и целостностью. Здесь — что он сделал и когда проверял в последний раз.</span></div>
+            <div id="maintBox" class="sub" style="margin-top:10px;line-height:1.8">—</div>
+            <button class="btn" style="margin-top:10px" data-onclick="App.runMaintenance" data-args="[]">Проверить сейчас</button>
+          </div>
+          <div class="setting">
+            <div class="lab"><b>Температура</b><span>Ниже — точнее и суше, выше — креативнее.</span></div>
+            <input type="range" id="temp" min="0" max="1.5" step="0.05" data-oninput="Document.tempV" data-args="[]" data-onchange="App.saveSettings" data-args="[&quot;temperature&quot;,{&quot;$sparkos&quot;:&quot;float&quot;,&quot;of&quot;:{&quot;$sparkos&quot;:&quot;value&quot;}}]">
+            <div class="val" id="tempV">0.7</div>
+          </div>
+          <div class="setting">
+            <div class="lab"><b>Контекст</b><span>Сколько токенов модели помнить в диалоге и файлах.</span></div>
+            <select id="ctx" data-onchange="App.saveSettings" data-args="[&quot;context_size&quot;,{&quot;$sparkos&quot;:&quot;int&quot;,&quot;of&quot;:{&quot;$sparkos&quot;:&quot;value&quot;},&quot;fallback&quot;:0}]">
+              <option value="2048">2 048</option><option value="4096">4 096</option>
+              <option value="8192">8 192</option><option value="16384">16 384</option><option value="32768">32 768</option>
+            </select>
+          </div>
+          <div class="setting">
+            <div class="lab"><b>Слоёв на GPU</b><span>0 — только процессор. Если есть NVIDIA — попробуйте 20–35, будет в разы быстрее.</span></div>
+            <input type="number" id="gpu" min="0" max="99" style="width:80px" data-onchange="App.saveSettings" data-args="[&quot;gpu_layers&quot;,{&quot;$sparkos&quot;:&quot;int&quot;,&quot;of&quot;:{&quot;$sparkos&quot;:&quot;value&quot;},&quot;fallback&quot;:0}]">
+          </div>
+          <div class="setting">
+            <div class="lab"><b>Запоминать автоматически</b><span>Система будет
+              запоминать то, что вы прямо о себе сказали («меня зовут…», «я живу в…»).
+              Выключите, если не хотите.</span></div>
+            <label class="switch"><input type="checkbox" id="memAuto" data-onchange="App.saveSettings" data-args="[&quot;memory_auto&quot;,{&quot;$sparkos&quot;:&quot;checked&quot;}]">
+              <span></span></label>
+          </div>
+          <div class="setting">
+            <div class="lab"><b>Потоки CPU</b><span>0 — авто (число ядер минус один).</span></div>
+            <input type="number" id="threads" min="0" max="64" style="width:80px" data-onchange="App.saveSettings" data-args="[&quot;threads&quot;,{&quot;$sparkos&quot;:&quot;int&quot;,&quot;of&quot;:{&quot;$sparkos&quot;:&quot;value&quot;},&quot;fallback&quot;:0}]">
+          </div>
+        </div>
+
+        <div class="sec"><h3>Внешняя модель (облако)</h3>
+          <div class="setting stack">
+            <div class="lab"><b>Отвечать через внешний сервер</b>
+              <span>Локальная модель работает на вашем процессоре — это 2–5 символов
+              в секунду. Внешний сервер отвечает в разы быстрее и умнее, но
+              <b>ваши вопросы уходят на чужой компьютер</b>. Пока облако включено,
+              доступ к вашим файлам закрыт — система не отправит документы наружу.</span></div>
+
+            <div style="margin-top:10px;display:flex;align-items:center;gap:10px">
+              <label class="switch">
+                <input type="checkbox" id="remEnabled" data-onchange="App.saveRemote" data-args="[{&quot;enabled&quot;:{&quot;$sparkos&quot;:&quot;checked&quot;}}]">
+                <span></span>
+              </label>
+              <span style="font-size:13px" id="remStateTxt">разрешено (выключено)</span>
+            </div>
+
+            <div style="margin-top:14px" id="remForm">
+              <div class="setting" style="padding:10px 0">
+                <div class="lab"><b>Сервис</b><span id="remPresetHint">Выберите из списка — адрес подставится сам.</span></div>
+                <select id="remPreset" data-onchange="App.pickPreset" data-args="[]"></select>
+              </div>
+              <div class="setting" style="padding:10px 0">
+                <div class="lab"><b>Адрес сервера</b><span>Обычно заканчивается на /v1</span></div>
+                <input type="text" id="remUrl" placeholder="https://…/v1"
+                       style="min-width:320px;background:var(--panel2);border:1px solid var(--line2);border-radius:8px;padding:7px 10px;color:var(--text)">
+              </div>
+              <div class="setting" style="padding:10px 0">
+                <div class="lab"><b>Ключ</b><span>Хранится только на этом компьютере.
+                Показывается замаскированным.</span></div>
+                <input type="password" id="remKey" placeholder="sk-…"
+                       style="min-width:320px;background:var(--panel2);border:1px solid var(--line2);border-radius:8px;padding:7px 10px;color:var(--text)">
+              </div>
+              <div class="setting" style="padding:10px 0">
+                <div class="lab"><b>Модель</b><span>Нажмите «Проверить подключение» —
+                сервер пришлёт список, и вы выберете из него.</span></div>
+                <select id="remModel" data-onchange="App.saveRemote" data-args="[{&quot;model&quot;:{&quot;$sparkos&quot;:&quot;value&quot;}}]"
+                        style="min-width:280px;background:var(--panel2);border:1px solid var(--line2);border-radius:8px;padding:7px 10px;color:var(--text)">
+                  <option value="">— сначала проверьте подключение —</option>
+                </select>
+              </div>
+              <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+                <button class="btn primary" data-onclick="App.testRemote" data-args="[]">Проверить подключение</button>
+                <button class="btn" data-onclick="App.saveRemoteFromForm" data-args="[]">Сохранить</button>
+                <button class="btn" data-onclick="App.remoteOff" data-args="[]">Вернуться на локальную</button>
+              </div>
+              <div id="remMsg" class="sub" style="margin-top:10px;line-height:1.7"></div>
+              <div class="setting" style="padding:10px 0">
+                <div class="lab"><b>Vision-анализ изображений</b><span>Отдельное разрешение: выбранная картинка будет отправляться на remote vision endpoint. По умолчанию выключено.</span></div>
+                <label class="switch"><input type="checkbox" id="visionEnabled" data-onchange="App.toggleVision" data-args="[{&quot;$sparkos&quot;:&quot;checked&quot;}]"><span></span></label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sec"><h3>Клавиатура</h3>
+          <div class="setting stack">
+            <div class="lab"><b>Русская и английская раскладка</b>
+              <span>Наборы включены оба. Переключение — <b>Alt+Shift</b> или
+              <b>Win+Пробел</b>. Если не переключается, нажмите кнопку ниже —
+              она применит настройку заново (это же происходит при запуске).</span></div>
+            <div id="kbState" class="sub" style="margin-top:8px">—</div>
+            <button class="btn" style="margin-top:10px" data-onclick="App.fixKeyboard" data-args="[]">Применить раскладку</button>
+          </div>
+        </div>
+
+        <div class="sec"><h3>Характер ИИ (системный промпт)</h3>
+          <textarea class="sp" id="sysprompt" spellcheck="false"></textarea>
+          <div style="display:flex;gap:8px;margin-top:9px">
+            <button class="btn primary" data-onclick="App.savePrompt" data-args="[]">Сохранить</button>
+            <button class="btn" data-onclick="App.resetPrompt" data-args="[]">Вернуть стандартный</button>
+          </div>
+        </div>
+
+        <div class="sec"><h3>Данные</h3>
+          <div class="setting">
+            <div class="lab"><b>Удалить все чаты</b><span>История переписки будет стёрта безвозвратно.</span></div>
+            <button class="btn danger" data-onclick="App.wipeChats" data-args="[]">Очистить историю</button>
+          </div>
+          <div class="setting">
+            <div class="lab"><b>Выгрузить модель из памяти</b><span>Освободит ОЗУ, не удаляя файл. Модель загрузится при следующем сообщении.</span></div>
+            <button class="btn" data-onclick="App.unloadModel" data-args="[]">Выгрузить</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div class="toast" id="toast"></div>
+<div class="scrim" id="scrim" data-onclick="App.toggleSide" data-args="[false]"></div>
+
+<div class="artifact-overlay hidden" id="artifactOverlay" data-onclick="App.closeArtifact" data-args="[]" data-if="target-self">
+  <section class="artifact-dialog" role="dialog" aria-modal="true" aria-labelledby="artifactTitle">
+    <header class="artifact-dialog-head">
+      <b id="artifactTitle">Предпросмотр вложения</b>
+      <a class="btn sm" id="artifactDownload" href="#" download>Скачать оригинал</a>
+      <button class="iconbtn" data-onclick="App.closeArtifact" data-args="[]" aria-label="Закрыть предпросмотр">✕</button>
+    </header>
+    <div class="artifact-dialog-body" id="artifactBody"></div>
+  </section>
+</div>
+
+<!-- ── приём файла: надёжная замена системному диалогу ──
+       В киоске Chromium работает в режиме --app, и системный диалог выбора
+       файла там часто НЕ ОТКРЫВАЕТСЯ ВООБЩЕ (нет xdg-desktop-portal, нет
+       оконного менеджера). Человек нажимал скрепку и не видел ничего —
+       именно так и было 02.12.2026. Поэтому основной путь: перетаскивание
+       или этот экран, который работает всегда. -->
+<div class="pickoverlay hidden" id="pickOverlay">
+  <div class="pickcard" id="pickCard">
+    <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="#9a7bff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom:12px">
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 9l5-5 5 5"/><path d="M12 4v12"/></svg>
+    <div style="font-size:17px;font-weight:650;margin-bottom:6px">Перетащите файл сюда</div>
+    <div style="font-size:13px;color:#9aa1b5;line-height:1.6;max-width:380px">
+      Перетащите файл в это окно из другого приложения (проводника) —
+      или нажмите кнопку ниже, чтобы открыть выбор файла.
+    </div>
+    <div style="display:flex;gap:10px;justify-content:center;margin-top:20px;flex-wrap:wrap">
+      <button class="btn primary" data-onclick="Document.fileinput" data-args="[]">Выбрать файл</button>
+      <button class="btn" data-onclick="App.closeFilePicker" data-args="[]">Закрыть</button>
+    </div>
+    <div style="font-size:11.5px;color:#6b7385;margin-top:18px;line-height:1.6">
+      Работают PDF, DOCX, XLSX, PPTX, TXT, MD, код, изображения и аудио — до 200 МБ.
+      Аудио можно прослушать в чате; распознавание речи пока не подключено.
+    </div>
+  </div>
+</div>
+
+<script src="/assets/security.js"></script>
+<script src="/assets/app.js"></script>
+</body>
+</html>

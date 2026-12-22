@@ -1,0 +1,16 @@
+fastapi>=0.110
+uvicorn>=0.27
+websockets>=12
+python-multipart>=0.0.9
+requests>=2.31
+llama-cpp-python>=0.2.90
+pywebview>=5.0
+pypdf>=4.0
+# Дополнительные office-инструменты ставятся по отдельному approval из чата.
+# python-docx>=1.1      — создание .docx
+# openpyxl>=3.1         — создание .xlsx
+# python-pptx>=0.6      — создание .pptx
+#
+# Локальный image-generation runtime НЕ является ручной post-install
+# зависимостью: target image ставит его из image/image-runtime.txt вместе с
+# ОС. Отдельно устанавливаются только модель и её веса.
