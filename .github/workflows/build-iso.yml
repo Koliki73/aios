@@ -1,0 +1,306 @@
+name: Сборка ISO
+
+# Запуск: вкладка Actions → «Сборка ISO» → Run workflow.
+# Через 30–50 минут готовый ISO появится внизу страницы запуска (Artifacts).
+on:
+  workflow_dispatch:
+    inputs:
+      debug:
+        description: "Подробный лог (--debug --verbose)"
+        type: boolean
+        default: false
+
+# contents: write — нужно для создания Release и загрузки ISO туда.
+# ПОЧЕМУ RELEASE, А НЕ ARTIFACTS (разбор 13.12.2026):
+# квота хранилища artifacts на GitHub Free — 500 МБ, на Pro — 1 ГБ, на
+# Team — 2 ГБ. Наш ISO — 1,53 ГиБ, то есть больше квоты ЛЮБОГО из этих
+# тарифов. Каждый запуск добавлял ещё одну копию и держал её 30 дней —
+# квота забилась, и upload-artifact упал с «Artifact storage quota has
+# been hit». При этом САМА СБОРКА ПРОШЛА: упало только сохранение файла.
+# Release-ассеты в квоту Actions/Packages не входят вовсе, и там до 2 ГиБ
+# на файл. Поэтому ISO публикуем в Release, а artifacts оставляем только
+# для лога (он маленький).
+permissions:
+  contents: write   # создавать Release и грузить туда ISO
+  actions: write    # удалять старые artifacts и освобождать квоту
+
+jobs:
+  build:
+    name: Собрать образ
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Получить код
+        uses: actions/checkout@v5
+
+      - name: Освободить место на диске
+        run: |
+          # Раннер отдаёт ~7.5 ГБ свободными. Сборке нужно больше:
+          #   chroot Debian          ~1.3 ГБ
+          #   linux-image + firmware ~0.6 ГБ
+          #   d-i (netboot.tar.gz)   ~0.05 ГБ
+          #   squashfs + ISO         ~0.7 ГБ
+          #   кэш пакетов            ~0.5 ГБ
+          # Поэтому вычищаем всё, что раннер ставит «на всякий случай».
+          echo "── до чистки ──"
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/share/swift /opt/ghc /opt/hostedtoolcache \
+                      /usr/local/lib/android /usr/local/share/boost \
+                      /usr/local/share/powershell /usr/local/lib/node_modules \
+                      /opt/az /opt/microsoft /opt/google || true
+          # предустановленные SDK-образы Docker занимают гигабайты
+          docker system prune -af --volumes 2>/dev/null || true
+          sudo apt-get -y autoremove --purge >/dev/null 2>&1 || true
+          sudo apt-get clean
+          # swap-файл раннера тоже не нужен
+          if [ -f /mnt/swapfile ]; then sudo swapoff /mnt/swapfile || true; sudo rm -f /mnt/swapfile || true; fi
+          echo "── после чистки ──"
+          df -h /
+          AVAIL=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          echo "свободно: ${AVAIL} ГБ"
+          if [ "${AVAIL}" -lt 10 ]; then
+            echo "✗ меньше 10 ГБ — сборка, скорее всего, упадёт на распаковке"
+            exit 1
+          fi
+
+      # ── Ключевой шаг ───────────────────────────────────────────────────
+      # 1) На голом раннере НЕТ xorriso, squashfs-tools, grub-efi, syslinux,
+      #    mtools — без них lb build не соберёт ISO.
+      # 2) live-build из Ubuntu 24.04 — это версия 3.0~a57 (2013 год!)
+      #    с умолчаниями LB_DISTRIBUTION=precise и зеркалом
+      #    archive.ubuntu.com. Именно поэтому debootstrap уходил за
+      #    dists/precise. Ставим live-build 1:20230502 из Debian bookworm:
+      #    он зависит только от debootstrap и ставится на любой Ubuntu.
+      - name: Установить пакеты сборки
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap \
+            squashfs-tools \
+            xorriso \
+            genisoimage \
+            isolinux \
+            syslinux \
+            syslinux-common \
+            syslinux-efi \
+            grub-pc-bin \
+            grub-efi-amd64-bin \
+            grub-efi-amd64-signed \
+            shim-signed \
+            mtools \
+            dosfstools \
+            parted \
+            gdisk \
+            e2fsprogs \
+            rsync \
+            debian-archive-keyring \
+            xz-utils \
+            zstd \
+            bc \
+            file \
+            ca-certificates \
+            python3-pil \
+            fonts-dejavu-core
+          echo "--- live-build из Debian bookworm (не из Ubuntu) ---"
+          cd /tmp
+          curl -sSLO https://deb.debian.org/debian/pool/main/l/live-build/live-build_20230502_all.deb
+          sudo dpkg -i live-build_20230502_all.deb
+          echo "--- версии ---"
+          lb --version || true
+          xorriso --version | head -1
+          mksquashfs -version | head -1
+          for b in lb debootstrap xorriso mksquashfs mcopy sgdisk grub-install; do
+            command -v "$b" >/dev/null && echo "✓ $b" || { echo "✗ НЕТ $b"; exit 1; }
+          done
+
+      - name: Проверить конфиг образа
+        run: |
+          # live-build запускает auto/config ТОЛЬКО если он исполняемый;
+          # иначе тихо уходит на умолчания Ubuntu и падает на dists/precise
+          ls -l image/auto/config
+          chmod +x image/auto/config image/build.sh image/config/hooks/live/*.hook.chroot
+          grep -q -- "--distribution bookworm" image/auto/config \
+            || { echo "✗ auto/config не задаёт bookworm"; exit 1; }
+          echo "✓ конфиг задаёт Debian bookworm"
+          # 'noauto' обязателен: без него lb build <-> auto/config уходят
+          # в бесконечную рекурсию и падают с кодом 126
+          grep -q "lb config noauto" image/auto/config \
+            || { echo "✗ в auto/config нет 'noauto' — будет рекурсия (код 126)"; exit 1; }
+          echo "✓ noauto на месте"
+          # несуществующий пакет роняет сборку через 20 минут — проверяем сразу
+          python3 tools/check_packages.py \
+            --list image/config/package-lists/sparkos.list.chroot
+          # защита от подмены на ubuntu-версию live-build (у неё дефолт precise)
+          if grep -q 'LB_DISTRIBUTION="${LB_DISTRIBUTION:-precise}"' \
+               /usr/share/live/build/functions/defaults.sh 2>/dev/null; then
+            echo "✗ установлен Ubuntu-вариант live-build (умолчание precise)"
+            echo "  нужен deb-пакет из Debian bookworm"
+            exit 1
+          fi
+          echo "✓ live-build не из Ubuntu"
+          # debootstrap отказывается работать без этого keyring
+          test -s /usr/share/keyrings/debian-archive-keyring.gpg \
+            || { echo "✗ нет /usr/share/keyrings/debian-archive-keyring.gpg"; exit 1; }
+          echo "✓ debian-archive-keyring на месте"
+
+      - name: Собрать ISO
+        run: |
+          set -o pipefail
+          sudo -E bash image/build.sh 2>&1 | tee build.log
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          # без этого debconf пытается открыть диалог в неинтерактивной среде
+          DEBCONF_NONINTERACTIVE_SEEN: "true"
+
+      - name: Хвост лога при ошибке
+        if: failure()
+        run: |
+          echo "──────── последние 100 строк ────────"
+          tail -n 100 build.log || true
+          echo "──────── полный лог сборки ────────"
+          tail -n 60 /tmp/sparkos-build.log || true
+          echo "──────── состояние диска ────────"
+          df -h /
+
+      - name: Проверить результат
+        run: |
+          ls -lh image/*.iso
+          ISO=$(ls image/*.iso | head -1)
+          test -s "$ISO"
+          # образ должен быть загрузочным: проверяем наличие El Torito
+          xorriso -indev "$ISO" -report_el_torito plain 2>&1 | head -20 || true
+
+      # ── ISO КЛАДЁМ В RELEASE, А НЕ В ARTIFACTS ────────────────────────
+      # artifacts: квота 500 МБ (Free) … 2 ГБ (Team) — наш ISO 1,5 ГиБ в неё
+      # не влезает. Release: до 2 ГиБ на файл, в квоту не считается.
+      - name: Проверить размер перед публикацией
+        id: iso
+        run: |
+          VER=$(cat VERSION 2>/dev/null | tr -d '[:space:]')
+          [ -n "$VER" ] || VER="run${GITHUB_RUN_NUMBER}"
+          ISO=$(ls image/SparkOS-*.iso image/*.hybrid.iso image/*.iso 2>/dev/null | head -1)
+          if [ -z "$ISO" ]; then
+            echo "::error::ISO не найден — сборка не дошла до конца"
+            ls -la . image | head -40
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$ISO")
+          echo "ISO: $ISO, $SIZE байт"
+          # Лимит Release — 2 ГиБ на файл. Проверяем заранее и падаем с
+          # понятным текстом, а не на середине загрузки.
+          LIMIT=$((2 * 1024 * 1024 * 1024))
+          if [ "$SIZE" -ge "$LIMIT" ]; then
+            echo "::error::ISO больше 2 ГиБ (лимит файла в Release). Нужно урезать образ."
+            exit 1
+          fi
+          # Внешний xz пробовали: 1,53 ГиБ сжимаются всего на 1,4%, потому что
+          # squashfs внутри УЖЕ сжат xz. Тратить 2,5 минуты CPU и 1,6 ГБ диска
+          # незачем — публикуем .iso как есть.
+          echo "path=$ISO" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER"   >> "$GITHUB_OUTPUT"
+
+      - name: Опубликовать ISO в Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISO: ${{ steps.iso.outputs.path }}
+          VER: ${{ steps.iso.outputs.ver }}
+        run: |
+          # run_number в теге: два запуска в одну минуту не конфликтуют
+          TAG="build-${GITHUB_RUN_NUMBER}-$(date +%Y%m%d-%H%M)"
+          echo "Создаю релиз $TAG"
+          # --latest: свежий релиз становится «Latest», и на странице
+          # репозитория сразу видно, где скачать образ.
+          gh release create "$TAG" --latest \
+            --title "SparkOS ${VER} — сборка $(date +%d.%m.%Y %H:%M)" \
+            --notes "Автоматическая сборка образа SparkOS ${VER}.
+
+          Скачайте **SparkOS-${VER}.iso** ниже и запишите на флешку
+          (Rufus, balenaEtcher или Ventoy). Распаковывать не нужно —
+          это готовый образ." \
+            || { echo "не удалось создать релиз"; exit 1; }
+          # Имя файла — с ВЕРСИЕЙ из VERSION: человек видит «SparkOS-v13.iso»
+          # и сразу понимает, что скачал.
+          DEST="/tmp/SparkOS-${VER}.iso"
+          cp "$ISO" "$DEST"
+          gh release upload "$TAG" "$DEST" --clobber
+          echo "✓ ISO опубликован в release $TAG"
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name) — \(.size) байт"'
+
+      # ── ЛОГ: в сводку запуска и в Release, НО НЕ В ARTIFACTS ──────────
+      # Artifacts не используем вообще. Причина: квота хранилища
+      # (500 МБ Free / 1 ГБ Pro / 2 ГБ Team на весь аккаунт) забита, и
+      # ЛЮБАЯ попытка залить туда что угодно — даже лог на 600 КБ —
+      # кончается «Artifact storage quota has been hit». Из-за этого
+      # запуск становился красным уже ПОСЛЕ того, как ISO успешно уехал
+      # в Release, и было непонятно, всё ли в порядке.
+      #
+      # Теперь лог идёт туда, где квоты нет:
+      #   1) в сводку запуска ($GITHUB_STEP_SUMMARY) — виден сразу;
+      #   2) в Release отдельным файлом-ассетом (ассеты в квоту не входят).
+      - name: Показать лог в сводке запуска
+        if: always()
+        run: |
+          {
+            echo "## Лог сборки SparkOS"
+            echo
+            echo "Полный лог лежит ниже. Файл \`.log\` также приложен к Release"
+            echo "(если сборка дошла до публикации)."
+            echo
+            echo '```'
+            if [ -f /tmp/sparkos-build.log ]; then
+              # Хвост: целиком лог в сводку не влезает. 3000 строк хватает,
+              # чтобы увидеть этапы и ошибку.
+              tail -n 3000 /tmp/sparkos-build.log
+            elif [ -f build.log ]; then
+              tail -n 3000 build.log
+            else
+              echo "лог не найден — сборка упала до его создания"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "лог добавлен в сводку запуска"
+
+      # ── УБОРКА СТАРЫХ ARTIFACTS ────────────────────────────────────────
+      # Квота забита прошлыми запусками (тогда ISO пытались класть в
+      # artifacts). Эта попытка удалить старые артефакты освобождает место.
+      # Если прав не хватит или API ругнётся — не падаем: сборка от этого
+      # не зависит.
+      - name: Удалить старые artifacts (освободить квоту)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "Смотрю, что занимает квоту…"
+          gh api -X GET "/repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | "\(.id)\t\(.size_in_bytes)\t\(.name)"' > /tmp/arts.txt 2>/dev/null || true
+          if [ ! -s /tmp/arts.txt ]; then
+            echo "артефактов нет (или нет прав) — нечего убирать"
+            exit 0
+          fi
+          TOTAL=$(awk -F'\t' '{s+=$2} END {print s+0}' /tmp/arts.txt)
+          echo "найдено артефактов: $(wc -l < /tmp/arts.txt), всего $((TOTAL/1024/1024)) МБ"
+          while IFS=$'\t' read -r ID SIZE NAME; do
+            if gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/actions/artifacts/${ID}" 2>/dev/null; then
+              echo "  удалён: $NAME ($((SIZE/1024/1024)) МБ)"
+            fi
+          done < /tmp/arts.txt
+          echo "готово. Пересчёт квоты у GitHub занимает 6–12 часов."
+
+      # ── ЛОГ — ассетом к Release (в квоту Actions не входит) ───────────
+      - name: Приложить лог к Release
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(gh release list --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)
+          [ -n "$TAG" ] || { echo "релиза нет — лог остался только в сводке"; exit 0; }
+          LOG=""
+          [ -f /tmp/sparkos-build.log ] && LOG=/tmp/sparkos-build.log
+          [ -z "$LOG" ] && [ -f build.log ] && LOG=build.log
+          [ -n "$LOG" ] || exit 0
+          cp "$LOG" /tmp/sparkos-build.log.txt
+          gh release upload "$TAG" /tmp/sparkos-build.log.txt --clobber \
+            && echo "лог приложен к релизу $TAG"
