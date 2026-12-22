@@ -35,6 +35,11 @@
         Promise.resolve(this.next()).catch(error => this.fail(error));
       });
       $('#back').addEventListener('click', () => this.back());
+      await this.fetchInfo();
+      this.render();
+    },
+
+    async fetchInfo() {
       try {
         const response = await sec.fetch('/api/setup/info');
         const data = await jsonOf(response);
@@ -45,6 +50,11 @@
         this.info = {disks: [], requirements: {}, tools: {}, is_root: false, is_sudo: false};
         this.loadError = errorText(error, 'Нет связи с установщиком');
       }
+    },
+
+    async refresh() {
+      if (this.starting || this.step === 3) return;
+      await this.fetchInfo();
       this.render();
     },
 
@@ -137,8 +147,25 @@
           </div>
           <div class="ver ${canInstall ? 'ok' : 'bad'}">
             <div class="l"><b>Admin-доступ к записи диска</b> · ${canInstall ? 'доступен' : 'не настроен'}</div>
-            <span class="tag ${canInstall ? 'ok' : 'bad'}">${canInstall ? 'потребуется подтверждение' : 'установка заблокирована'}</span>
+            <span class="tag ${canInstall ? 'ok' : 'bad'}">${canInstall ? 'потребуется подтверждение' : 'создаётся одной командой ниже'}</span>
           </div>
+          ${!canInstall ? `<div class="warnbox"><div><b>Admin-доступ ещё не создан — сделайте это один раз за live-сессию.</b>
+            <div class="sub" style="margin-top:8px;line-height:1.9;color:#c9cede">
+            1. Нажмите <b>Ctrl+Alt+F2</b> — откроется текстовый терминал.<br>
+            2. Войдите как <b>root</b> (пароль пустой — просто Enter).<br>
+            3. Выполните: <span class="mono">/usr/local/sbin/sparkos-admin-bootstrap</span><br>
+            4. Перепишите показанный токен — он выводится <b>один раз</b>.<br>
+            5. Вернитесь сюда и нажмите «Проверить снова».
+            </div>
+            <div class="sub" style="margin-top:9px;line-height:1.7;color:#9aa1b5">
+            Если терминал молчит (чёрный экран) или root не пускает: перезагрузитесь,
+            в меню загрузки на любом пункте нажмите <b>e</b>, добавьте в строку
+            <span class="mono">linux</span> параметр
+            <span class="mono">systemd.unit=rescue.target</span>, загрузитесь в консоль,
+            выполните команду выше, затем <span class="mono">systemctl default</span>
+            (без перезагрузки — иначе токен потеряется).
+            </div></div></div>
+            <button class="btn" style="margin-top:10px" ${sec.ev('click', 'Wiz.refresh', [])}>Проверить снова</button>` : ''}
           ${this.loadError ? `<div class="warnbox"><div><b>Не удалось загрузить сведения.</b><br>${esc(this.loadError)}</div></div>` : ''}
           <div class="box" style="margin-top:14px">
             <b>Используйте только тестовый диск и изолированную проверку.</b>
@@ -196,6 +223,15 @@
           </div>
           <div class="warnbox"><div><b>Всё содержимое ${esc(disk.dev)} будет удалено безвозвратно.</b><br>
           Проверьте модель и размер: ${esc(disk.model || 'модель не указана')}, ${esc(String(disk.size_bytes))} байт.</div></div>
+          ${!this.canInstall() ? `<div class="warnbox"><div><b>Нет admin-доступа — установка заблокирована до его создания.</b>
+            <div class="sub" style="margin-top:7px;line-height:1.9;color:#c9cede">
+            Ctrl+Alt+F2 → войти <b>root</b> (пароль пустой) → выполнить <span class="mono">/usr/local/sbin/sparkos-admin-bootstrap</span>
+            → переписать токен (показывается один раз) → вернуться сюда и нажать «Проверить снова».
+            Если терминал молчит или root не пускает — запасной путь (rescue-режим)
+            описан на первом шаге.
+            </div></div></div>
+            <button class="btn" style="margin-top:10px" ${sec.ev('click', 'Wiz.refresh', [])}>Проверить снова</button>
+            <div style="height:14px"></div>` : ''}
           <label for="ack" class="sub">Введите точно: <span class="mono">${ACK}</span></label>
           <input id="ack" class="mono" autocomplete="off" spellcheck="false" style="width:100%;margin-top:8px;padding:11px;background:#0b0c10;color:#fff;border:1px solid #596179;border-radius:8px">`);
         const ack = $('#ack');
