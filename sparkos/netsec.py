@@ -220,47 +220,65 @@ def open_url(url: str, *, allow_private: bool = False, method: str = "GET",
              timeout: float = 20.0, max_response_bytes: int = 16 * 1024 * 1024) -> Response:
     if type(max_response_bytes) is not int or not (1 <= max_response_bytes <= 64 * 1024**3):
         raise NetworkError("некорректный лимит ответа")
-    policy = resolve_policy(url, allow_private=allow_private)
-    if policy.scheme == "https":
-        connection: Any = _PinnedHTTPSConnection(policy.address, policy.port,
-                                                 policy.hostname, timeout)
-    else:
-        connection = http.client.HTTPConnection(policy.address, policy.port, timeout=timeout)
-    request_headers = {"Accept": "application/json", "User-Agent": "SparkOS/15-fixed",
-                       **(headers or {})}
-    # http.client would otherwise use the pinned IP in Host.
-    host = policy.hostname
-    if ":" in host:
-        host = "[" + host + "]"
-    default = 443 if policy.scheme == "https" else 80
-    if policy.port != default:
-        host += f":{policy.port}"
-    try:
-        connection.putrequest(method, policy.path, skip_host=True, skip_accept_encoding=True)
-        connection.putheader("Host", host)
-        for key, value in request_headers.items():
-            if not isinstance(key, str) or not isinstance(value, str) or "\n" in key + value or "\r" in key + value:
-                raise NetworkError("некорректный HTTP header")
-            connection.putheader(key, value)
-        if data is not None:
-            connection.putheader("Content-Length", str(len(data)))
-        connection.endheaders(data)
-        raw = connection.getresponse()
-        if 300 <= raw.status < 400:
-            raw.close()
+    # 22.12.2026: редиректы разрешены БЕЗОПАСНО — каждый hop заново проходит
+    # resolve_policy (только https + публичный хост; SSRF-защита сохраняется),
+    # максимум 3 редиректа, только для GET/HEAD. Раньше302 huggingface.co
+    # (resolve/main → CDN) блокировал скачивание каталога моделей (грабля 91).
+    from urllib.parse import urljoin
+    for hop in range(4):
+        policy = resolve_policy(url, allow_private=allow_private)
+        if policy.scheme == "https":
+            connection: Any = _PinnedHTTPSConnection(policy.address, policy.port,
+                                                     policy.hostname, timeout)
+        else:
+            connection = http.client.HTTPConnection(policy.address, policy.port, timeout=timeout)
+        request_headers = {"Accept": "application/json", "User-Agent": "SparkOS/15-fixed",
+                           **(headers or {})}
+        # http.client would otherwise use the pinned IP in Host.
+        host = policy.hostname
+        if ":" in host:
+            host = "[" + host + "]"
+        default = 443 if policy.scheme == "https" else 80
+        if policy.port != default:
+            host += f":{policy.port}"
+        try:
+            connection.putrequest(method, policy.path, skip_host=True, skip_accept_encoding=True)
+            connection.putheader("Host", host)
+            for key, value in request_headers.items():
+                if not isinstance(key, str) or not isinstance(value, str) or "\n" in key + value or "\r" in key + value:
+                    raise NetworkError("некорректный HTTP header")
+                connection.putheader(key, value)
+            if data is not None:
+                connection.putheader("Content-Length", str(len(data)))
+            connection.endheaders(data)
+            raw = connection.getresponse()
+            if 300 <= raw.status < 400:
+                location = None
+                for key, value in raw.getheaders():
+                    if key.lower() == "location":
+                        location = value
+                        break
+                raw.close()
+                connection.close()
+                if not location or method not in ("GET", "HEAD") or hop == 3:
+                    raise NetworkError("HTTP redirect без безопасного URL или превышен лимит хопов")
+                nxt = urljoin(url, location)
+                if resolve_policy(nxt, allow_private=False).scheme != "https":
+                    raise NetworkError("redirect ведёт не на https — запрещено")
+                url = nxt
+                continue
+            response_headers = {key.lower(): value for key, value in raw.getheaders()}
+            length = response_headers.get("content-length")
+            if length and (not length.isdigit() or int(length) > max_response_bytes):
+                raw.close()
+                connection.close()
+                raise NetworkError("Content-Length превышает безопасный лимит")
+            return Response(raw.status, raw.reason, response_headers, raw, connection,
+                            max_bytes=max_response_bytes)
+        except Exception:
             connection.close()
-            raise NetworkError("HTTP redirects запрещены; проверьте точный origin вручную")
-        response_headers = {key.lower(): value for key, value in raw.getheaders()}
-        length = response_headers.get("content-length")
-        if length and (not length.isdigit() or int(length) > max_response_bytes):
-            raw.close()
-            connection.close()
-            raise NetworkError("Content-Length превышает безопасный лимит")
-        return Response(raw.status, raw.reason, response_headers, raw, connection,
-                        max_bytes=max_response_bytes)
-    except Exception:
-        connection.close()
-        raise
+            raise
+    raise NetworkError("HTTP redirects: превышен лимит хопов")
 
 
 def error_detail(status: int, body: bytes) -> str:

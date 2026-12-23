@@ -203,11 +203,12 @@ class InstallJob:
         try:
             with self.lock:
                 self.percent = 5
-                self.line = "Проверка admin credential и диска root-helper…"
+                self.line = "Проверка диска root-helper…"
+            # без admin-сессии: решение владельца 22.12.2026 (WP0 R111 amendment)
             result = admin_gate.run_root("installer.run", {
                 "device": disk, "ack": "ERASE AND INSTALL SPARKOS",
                 "expected": expected,
-            }, timeout=3600)
+            }, timeout=3600, require_session=False)
             output = "\n".join(str(result.get(key) or "") for key in ("stdout", "stderr") if result.get(key))
             lines = [line for line in output.splitlines() if line.strip()]
             with self.lock:

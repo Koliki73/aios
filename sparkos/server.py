@@ -3595,7 +3595,10 @@ async def setup_reboot(req: Request):
         try:
             # The web confirmation is bound to the completed disk above;
             # the fixed helper's reboot action intentionally takes no payload.
-            result = admin_gate.run_root("setup.reboot", {}, timeout=180)
+            # без admin-сессии (то же решение 22.12.2026): done-marker и
+            # сверка disk уже проверены выше и перепроверяются helper'ом.
+            result = admin_gate.run_root("setup.reboot", {}, timeout=180,
+                                         require_session=False)
             if not result.get("ok"):
                 print("SparkOS reboot failed:", result.get("error") or result.get("stderr"))
         except (admin_gate.AdminError, admin_gate.AdminRequired) as exc:

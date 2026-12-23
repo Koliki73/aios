@@ -276,16 +276,23 @@ def _validated_root_result(result: Any) -> dict[str, Any]:
 
 
 def _run_root_direct(action: str, payload: dict[str, Any],
-                     timeout: float) -> dict[str, Any]:
-    """The only path that reads the raw admin session and builds its envelope."""
-    session = _require_session()
+                     timeout: float, *, require_session: bool = True) -> dict[str, Any]:
+    """The only path that reads the raw admin session and builds its envelope.
+
+    require_session=False — только установочный флоу (installer.run,
+    setup.reboot; решение владельца 22.12.2026, WP0 amendment к R111):
+    конверт уходит без admin_token, helper аутентифицирует все остальные
+    действия сам.
+    """
+    admin_token = _require_session()["token"] if require_session else None
     helper = _checked_helper_path()
-    envelope = {
+    envelope: dict[str, Any] = {
         "version": 1,
         "action": action,
-        "admin_token": session["token"],
         "payload": payload,
     }
+    if admin_token is not None:
+        envelope["admin_token"] = admin_token
     try:
         raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     except (TypeError, ValueError) as exc:
@@ -315,8 +322,12 @@ def _run_root_direct(action: str, payload: dict[str, Any],
 
 
 def run_root(action: str, payload: dict[str, Any] | None = None,
-             timeout: float = 120.0) -> dict[str, Any]:
-    """Invoke a child broker or the direct fixed helper with admin credential."""
+             timeout: float = 120.0, *, require_session: bool = True) -> dict[str, Any]:
+    """Invoke a child broker or the direct fixed helper with admin credential.
+
+    require_session=False действует только на прямом пути (см.
+    _run_root_direct); брокер-ветка авторизует вызов независимо.
+    """
     action, payload, timeout = _validated_root_request(action, payload, timeout)
     with _LOCK:
         broker = _ROOT_BROKER
@@ -324,7 +335,7 @@ def run_root(action: str, payload: dict[str, Any] | None = None,
         # No _require_session(), raw token or credential envelope exists on
         # this branch.  The parent broker independently authorizes the call.
         return _validated_root_result(broker(action, payload, timeout))
-    return _run_root_direct(action, payload, timeout)
+    return _run_root_direct(action, payload, timeout, require_session=require_session)
 
 
 def rotate(new_token: Any) -> dict[str, Any]:
