@@ -88,30 +88,40 @@ def list_disks() -> list[dict]:
     if live_src:
         live_unknown = not bool(live_disk)
 
-    result = subprocess.run(["lsblk", "-dno", "NAME,SIZE,MODEL,RM,TYPE"],
+    # 23.12.2026 (грабля 93): раньше lsblk парсился split(None,4) — модель
+    # рвалась до первого слова (а при пустой модели на роль model попадал rm),
+    # helper сравнивал с ПОЛНОЙ и отклонял установку «диск изменился», а wizard
+    # терял текст ошибки → на экране «код 1, не сказав причины». Парсим JSON —
+    # тем же способом, что и helper.
+    result = subprocess.run(["lsblk", "-J", "-d", "-o",
+                             "PATH,NAME,SIZE,MODEL,RM,TYPE"],
                             capture_output=True, text=True)
-    for line in result.stdout.splitlines():
-        parts = line.split(None, 4)
-        if len(parts) < 4:
+    try:
+        rows = json.loads(result.stdout or "{}").get("blockdevices") or []
+    except json.JSONDecodeError:
+        rows = []
+    for row in rows:
+        if not isinstance(row, dict):
             continue
-        name, size, model, rm = parts[0], parts[1], parts[2], parts[3]
-        typ = parts[4] if len(parts) > 4 else ""
+        name = str(row.get("name") or "")
+        typ = str(row.get("type") or "")
         if name.startswith(("loop", "zram", "sr")) or typ == "rom":
             continue
-        dev = f"/dev/{name}"
+        dev = str(row.get("path") or f"/dev/{name}")
         canonical = _canonical_dev(dev)
         if not canonical:
             continue
         size_b = _disk_size(dev)
         if size_b < 4 * 1024**3:            # мелочь вроде картридера пропускаем
             continue
+        model = str(row.get("model") or "").strip()
         out.append({
             "dev": dev,
             "name": name,
-            "size": size,
+            "size": str(row.get("size") or ""),
             "size_bytes": size_b,
-            "model": model.strip() if model.strip() not in ("-", "") else "",
-            "removable": rm == "1",
+            "model": "" if model == "-" else model,
+            "removable": bool(row.get("rm")),
             "is_live": True if live_unknown else bool(live_disk) and canonical == live_disk,
             "parts": _parts(dev),
         })
@@ -127,16 +137,29 @@ def _disk_size(dev: str) -> int:
 
 
 def _parts(dev: str) -> list[dict]:
-    r = subprocess.run(["lsblk", "-rno", "NAME,SIZE,FSTYPE,LABEL", dev],
+    # 23.12.2026 (грабля 94): тот же класс, что у list_disks — LABEL с
+    # пробелами рвался split'ом. Парсим JSON-дерево (сам диск не показываем).
+    r = subprocess.run(["lsblk", "-J", "-o", "NAME,SIZE,FSTYPE,LABEL", dev],
                        capture_output=True, text=True)
-    res = []
-    for line in r.stdout.splitlines()[1:]:
-        p = line.split(None, 3)
-        if not p:
-            continue
-        res.append({"dev": f"/dev/{p[0]}", "size": p[1] if len(p) > 1 else "",
-                    "fs": p[2] if len(p) > 2 and p[2] != "" else "",
-                    "label": p[3] if len(p) > 3 else ""})
+    res: list[dict] = []
+    try:
+        rows = json.loads(r.stdout or "{}").get("blockdevices") or []
+    except json.JSONDecodeError:
+        return res
+
+    def walk(nodes: list) -> None:
+        for row in nodes:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("name") or "")
+            if name and f"/dev/{name}" != dev:
+                res.append({"dev": f"/dev/{name}",
+                            "size": str(row.get("size") or ""),
+                            "fs": str(row.get("fstype") or ""),
+                            "label": str(row.get("label") or "")})
+            walk(row.get("children") or [])
+
+    walk(rows)
     return res
 
 
@@ -209,6 +232,17 @@ class InstallJob:
                 "device": disk, "ack": "ERASE AND INSTALL SPARKOS",
                 "expected": expected,
             }, timeout=3600, require_session=False)
+            if not result.get("ok"):
+                # Helper отклонил ДО запуска скрипта — причина в error
+                # («диск изменился», «нельзя стирать live-диск»…). Раньше она
+                # терялась: лог пуст → на экране «код 1, не сказав причины»
+                # (грабля 93).
+                reason = str(result.get("error") or "").strip()
+                with self.lock:
+                    self.error = reason or self._explain(int(result.get("returncode") or 1))
+                    self.log.append(self.error)
+                    self.running = False
+                return
             output = "\n".join(str(result.get(key) or "") for key in ("stdout", "stderr") if result.get(key))
             lines = [line for line in output.splitlines() if line.strip()]
             with self.lock:
