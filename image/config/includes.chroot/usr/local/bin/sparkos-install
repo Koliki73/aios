@@ -107,22 +107,40 @@ canonical_block() {
   printf '%s\n' "$dev"
 }
 
-# диск, на котором живёт live-система (флешка) — его трогать нельзя
-live_disk() {
-  local src="$1" dev parent
+# диск, на котором живёт live-система (флешка) — его трогать нельзя.
+# 23.12.2026 (грабля 95): ISO бывает загружен через loop (Ventoy,
+# loopback-grub) — у /dev/loopN нет disk-предка, и раньше установка
+# падала с «не удалось определить live-диск». Теперь: loop резолвится
+# через backing_file на носитель файла (рекурсия, глубина ≤4), CD/DVD
+# (rom) не может быть целью установки (допустимы sd/mmcblk/nvme) —
+# пустой результат безопасен; всё прочее fail-closed как раньше.
+live_disk() { _live_disk "${1:-}" 0; }
+_live_disk() {
+  local src="$1" depth="$2" dev parent kind bf mntsrc
   [ -z "$src" ] && return 1
+  [ "$depth" -gt 4 ] && return 1
   src="${src%%[*}"
   dev=$(canonical_block "$src") || return 1
   parent=$(lsblk -no PKNAME "$dev" 2>/dev/null) || return 1
   parent=${parent%%$'\n'*}
   if [ -n "$parent" ]; then
     canonical_block "/dev/$parent"
-  else
-    local kind
-    kind=$(lsblk -no TYPE "$dev" 2>/dev/null) || return 1
-    [ "$kind" = "disk" ] || return 1
-    printf '%s\n' "$dev"
+    return
   fi
+  kind=$(lsblk -no TYPE "$dev" 2>/dev/null) || return 1
+  case "$kind" in
+    disk) printf '%s\n' "$dev" ;;
+    rom)  return 0 ;;
+    loop)
+      bf=$(cat "/sys/block/${dev##*/}/loop/backing_file" 2>/dev/null) || return 1
+      bf="${bf% (deleted)}"
+      [ -n "$bf" ] || return 1
+      mntsrc=$(findmnt -n -o SOURCE --target "$(dirname "$bf")" 2>/dev/null) || return 1
+      [ -n "$mntsrc" ] || return 1
+      _live_disk "$mntsrc" $((depth + 1))
+      ;;
+    *) return 1 ;;
+  esac
 }
 
 # ── 2. какой диск ставим ─────────────────────────────────────────────────────

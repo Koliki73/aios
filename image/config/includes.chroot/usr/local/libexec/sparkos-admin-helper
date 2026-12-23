@@ -238,31 +238,91 @@ def canonical_block(raw: object) -> str:
     return resolved
 
 
-def backing_disks(raw: object) -> set[str]:
-    """Return every whole disk backing a disk/partition/mapper via lsblk -s."""
+def loop_backing_file(dev: str) -> str:
+    """Путь к файлу-основе loop-устройства из sysfs ("" если нет)."""
+    try:
+        raw = Path(f"/sys/block/{os.path.basename(dev)}/loop/backing_file").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return raw.strip().split(" (deleted)", 1)[0].strip()
+
+
+def backing_disks(raw: object, depth: int = 0) -> set[str]:
+    """Return every whole disk backing a disk/partition/mapper.
+
+    23.12.2026 (грабля 95): установка падала на5% с «у источника нет
+    идентифицированного whole disk» — ISO бывает загружен через loop
+    (Ventoy, loopback-grub), у /dev/loopN нет disk-предка. Теперь:
+      · rom (CD/DVD) не может быть целью установки (допустимы sd/mmcblk/nvme)
+        — пустой набор безопасен;
+      · loop резолвится: backing_file → findmnt носителя файла → рекурсия;
+      · раздел, у которого lsblk -s не показал предка, получает его по PKNAME
+        (зеркало скрипта); обходится ВСЁ лес, а не только rows[0];
+      · прочее — fail-closed как раньше.
+    """
+    if depth > 4:
+        fail("слишком глубокая цепочка backing devices; установка запрещена")
     dev = canonical_block(raw)
+    typ = ""
+    kind = run_fixed(["/usr/bin/lsblk", "-dn", "-o", "TYPE", dev], 10)
+    if kind.get("ok"):
+        lines = (kind.get("stdout") or "").strip().splitlines()
+        typ = lines[0].strip() if lines else ""
+    if typ == "rom":
+        return set()
+    if typ == "loop":
+        backing = loop_backing_file(dev)
+        if not backing:
+            fail("loop-носитель без backing file; установка запрещена")
+        mnt = run_fixed(["/usr/bin/findmnt", "-n", "-o", "SOURCE", "--target",
+                         str(Path(backing).parent)], 10)
+        src = (mnt.get("stdout") or "").strip().splitlines()
+        if not mnt.get("ok") or not src or not src[0].strip():
+            fail("не удалось определить носитель файла loop-носителя; установка запрещена")
+        return backing_disks(src[0].strip().split("[", 1)[0].strip(), depth + 1)
     result = run_fixed(["/usr/bin/lsblk", "-s", "-J", "-b", "-o",
                         "PATH,NAME,TYPE", dev], 15)
     if not result.get("ok"):
         fail("lsblk --inverse не смог проверить backing disks")
     disks: set[str] = set()
+    seen: set[str] = set()
     try:
-        rows = json.loads(result.get("stdout", ""))["blockdevices"]
-        if not rows or not isinstance(rows[0], dict):
+        rows = json.loads(result.get("stdout", "")).get("blockdevices")
+        if not isinstance(rows, list) or not rows:
             raise ValueError("некорректный lsblk row")
-        if canonical_block(rows[0].get("path")) != dev:
-            raise ValueError("lsblk вернул другое устройство")
+
         def walk(node: dict) -> None:
-            path = canonical_block(node.get("path"))
+            path = node.get("path")
+            if not isinstance(path, str):
+                raise ValueError("некорректный lsblk path")
+            cp = canonical_block(path)
+            seen.add(cp)
             if node.get("type") == "disk":
-                disks.add(path)
+                disks.add(cp)
             for child in node.get("children", []) or []:
                 if not isinstance(child, dict):
                     raise ValueError("некорректный lsblk child")
                 walk(child)
-        walk(rows[0])
-    except (AttributeError, KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("некорректный lsblk row")
+            walk(row)
+    except (AttributeError, TypeError, ValueError, json.JSONDecodeError) as exc:
         fail(f"не удалось определить backing disks: {exc}")
+    if dev not in seen:
+        fail("lsblk вернул другое устройство")
+    if not disks:
+        # Зеркало скрипта: у раздела предок есть всегда — PKNAME не зависит
+        # от формы дерева lsblk -s.
+        pk = run_fixed(["/usr/bin/lsblk", "-dn", "-o", "PKNAME", dev], 10)
+        names = (pk.get("stdout") or "").strip().splitlines()
+        parent = names[0].strip() if names else ""
+        if pk.get("ok") and parent:
+            pdev = canonical_block(f"/dev/{parent}")
+            if pdev:
+                disks.add(pdev)
     if not disks:
         fail("у источника нет идентифицированного whole disk; установка запрещена")
     return disks
@@ -281,7 +341,13 @@ def live_disks() -> set[str]:
             source = str(node.get("source", ""))
             if (target in {"/lib/live/mount/medium", "/run/live/medium"}
                     or target.startswith(("/run/live/", "/lib/live/"))):
-                live.update(backing_disks(source))
+                # 23.12.2026 (грабля 95): не-блочные источники (tmpfs,
+                # overlay под /run/live/*) не дают disk для запрета и раньше
+                # роняли canonical_block. Носитель live всегда /dev/*; если
+                # он действительно не блочный — защиту держит скрипт (die
+                # в начале установки, fail-closed).
+                if source.startswith("/dev/"):
+                    live.update(backing_disks(source))
             for child in node.get("children", []) or []:
                 walk(child)
         tree = json.loads(result.get("stdout", ""))
