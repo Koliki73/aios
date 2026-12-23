@@ -209,9 +209,16 @@ sgdisk -n 3:0:0     -t 3:8300 -c 3:SparkOS "$DISK" >/dev/null || die "не уд�
 
 sleep 1
 partprobe "$DISK" 2>/dev/null || partx -u "$DISK" 2>/dev/null || true
-# имена разделов: nvme0n1p1 / sda1
-if [ -e "${DISK}1" ]; then P1="${DISK}1"; P2="${DISK}2"; P3="${DISK}3"
-else P1="${DISK}p1"; P2="${DISK}p2"; P3="${DISK}p3"; fi
+# Имена разделов по соглашению ядра: имя диска кончается ЦИФРОЙ
+# (nvme0n1, mmcblk0) → разделы с префиксом p; иначе (sda) — без.
+# Раньше форма выбиралась по факту существования "${DISK}1": на системе с
+# диском/namespace nvme0n11 или mmcblk11 это дало бы путь К ДРУГОМУ ДИСКУ
+# и mkfs на чужом носителе (грабля 94). Правило ядра строгое, existence-
+# проверка — нет.
+case "$DISK" in
+  *[0-9]) P1="${DISK}p1"; P2="${DISK}p2"; P3="${DISK}p3" ;;
+  *)      P1="${DISK}1";  P2="${DISK}2";  P3="${DISK}3" ;;
+esac
 for p in "$P1" "$P2" "$P3"; do [ -b "$p" ] || die "нет раздела $p"; done
 
 step "форматирую"
