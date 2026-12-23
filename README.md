@@ -143,18 +143,18 @@ ISO ~300–350 МБ, но рендеринг капризнее. Прошивк�
 
 1. Загрузите live USB. `sparkos-session` сама открывает
    `http://127.0.0.1:7077/setup`; obsolete kernel flag `sparkos.install=1` не нужен.
-2. В этой же live-сессии откройте **уже авторизованный локальный root TTY**
-   (Ctrl+Alt+F2) и один раз инициализируйте отдельный admin credential именно
-   без `sudo` (у `spark` нет общего sudo):
-   ```bash
-   /usr/local/sbin/sparkos-admin-bootstrap
-   ```
-   Script отклоняет SSH/pts, redirected stdin/stdout и sudo/pkexec environment.
-   Raw token показывается один раз; сохраните его offline. **Не перезагружайте**
-   live USB между bootstrap и установкой: credential живёт в RAM этой сессии.
-3. Вернитесь в мастер, разблокируйте admin token, выберите диск, сверьте model/size
-   и введите точно `ERASE AND INSTALL SPARKOS`. Helper повторно проверяет identity,
-   live/root protection и подтверждение перед root-only installer.
+2. Выберите диск, сверьте model/size и введите точно `ERASE AND INSTALL SPARKOS`.
+   Установка **не требует admin-credential** (решение владельца 22.12.2026,
+   см. amendment к D-S8-R5/R111): мастер работает по session-токену (loopback),
+   а root-only установку выполняет fixed helper `installer.run`, который
+   повторно проверяет identity диска, live/root protection и точное
+   подтверждение. Агент без session-токена установку вызвать не может.
+   *Отдельно:* admin-credential по-прежнему нужен для настроек после установки —
+   создаётся один раз `sparkos-admin-bootstrap` из root-консоли
+   (Ctrl+Alt+F2, если терминал отвечает; иначе rescue-режим загрузки
+   `systemd.unit=rescue.target`, см. docs/11).
+3. Дождитесь прогресса и нажмите «Перезагрузиться» — команда доступна только
+   после финального done-marker установщика и уходит в тот же fixed helper.
 
 Installer создаёт `ESP 512 МБ` + `BIOS-boot 1 МБ` + `root ext4`, переносит систему
 через rsync, пишет fstab по UUID и ставит GRUB. Reboot доступен отдельной кнопкой

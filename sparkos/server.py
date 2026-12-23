@@ -3555,7 +3555,10 @@ async def setup_install(req: Request):
     if size_bytes != current_size or model != current_model:
         return JSONResponse({"error": "диск изменился после показа списка; обновите страницу"}, status_code=409)
     normalized = {"size_bytes": size_bytes, "model": model}
-    _admin_gate(req, "installer.run", {"disk": disk, "ack": ack, "expected": normalized})
+    # admin-гейт установки убран по решению владельца 22.12.2026 (WP0 amendment
+    # к D-S8-R5/R111): остаются session-токен, Host/Origin, точная фраза ACK,
+    # live-диск и identity-сверка; агент без session-токена по-прежнему не может
+    # вызвать установку.
     try:
         started = install_wizard.job.start(disk, normalized)
     except RuntimeError as exc:
@@ -3585,7 +3588,8 @@ async def setup_reboot(req: Request):
         return JSONResponse({"error": "перезагрузка доступна только после успешной установки"}, status_code=409)
     if not isinstance(state.get("disk"), str) or disk != state["disk"]:
         return JSONResponse({"error": "disk не совпадает с завершённой установкой"}, status_code=409)
-    _admin_gate(req, "system.reboot", {"disk": disk})
+    # admin-гейт перезагрузки убран тем же решением 22.12.2026: защищают
+    # done-marker-состояние, сверка disk и fixed-helper setup.reboot.
     def _reboot() -> None:
         time.sleep(1.0)  # flush the HTTP response before systemd stops services
         try:

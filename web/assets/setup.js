@@ -80,8 +80,9 @@
       const requirements = source.requirements && typeof source.requirements === 'object' ?
         source.requirements : {};
       const tools = source.tools && typeof source.tools === 'object' ? source.tools : {};
+      const admin = source.admin && typeof source.admin === 'object' ? source.admin : {};
       return {disks, requirements, tools, is_root: source.is_root === true,
-        is_sudo: source.is_sudo === true};
+        is_sudo: source.is_sudo === true, admin};
     },
 
     selected() {
@@ -89,9 +90,12 @@
     },
 
     canInstall() {
-      // Legacy is_sudo means admin credential + fixed helper availability;
-      // it is not a general-sudo check. The server still enforces admin gate.
-      return !!(this.info.is_root || this.info.is_sudo);
+      // 22.12.2026 (решение владельца): установке нужен только working
+      // fixed-helper (spark → root-канал) или root-сессия — admin-credential
+      // на установке больше не требуется. Сервер дополнительно держит
+      // session/Host/Origin, точную фразу ACK и identity-сверку диска.
+      const helper = this.info.admin && this.info.admin.helper_available === true;
+      return !!(this.info.is_root || helper || this.info.is_sudo);
     },
 
     setStep(step) {
@@ -146,26 +150,9 @@
             <span class="tag ${toolsOk ? 'ok' : 'bad'}">${toolsOk ? 'готово' : 'проверьте ISO'}</span>
           </div>
           <div class="ver ${canInstall ? 'ok' : 'bad'}">
-            <div class="l"><b>Admin-доступ к записи диска</b> · ${canInstall ? 'доступен' : 'не настроен'}</div>
-            <span class="tag ${canInstall ? 'ok' : 'bad'}">${canInstall ? 'потребуется подтверждение' : 'создаётся одной командой ниже'}</span>
+            <div class="l"><b>Канал установки</b> · ${canInstall ? 'готов' : 'helper недоступен'}</div>
+            <span class="tag ${canInstall ? 'ok' : 'bad'}">${canInstall ? 'установка без паролей' : 'проверьте sudoers'}</span>
           </div>
-          ${!canInstall ? `<div class="warnbox"><div><b>Admin-доступ ещё не создан — сделайте это один раз за live-сессию.</b>
-            <div class="sub" style="margin-top:8px;line-height:1.9;color:#c9cede">
-            1. Нажмите <b>Ctrl+Alt+F2</b> — откроется текстовый терминал.<br>
-            2. Войдите как <b>root</b> (пароль пустой — просто Enter).<br>
-            3. Выполните: <span class="mono">/usr/local/sbin/sparkos-admin-bootstrap</span><br>
-            4. Перепишите показанный токен — он выводится <b>один раз</b>.<br>
-            5. Вернитесь сюда и нажмите «Проверить снова».
-            </div>
-            <div class="sub" style="margin-top:9px;line-height:1.7;color:#9aa1b5">
-            Если терминал молчит (чёрный экран) или root не пускает: перезагрузитесь,
-            в меню загрузки на любом пункте нажмите <b>e</b>, добавьте в строку
-            <span class="mono">linux</span> параметр
-            <span class="mono">systemd.unit=rescue.target</span>, загрузитесь в консоль,
-            выполните команду выше, затем <span class="mono">systemctl default</span>
-            (без перезагрузки — иначе токен потеряется).
-            </div></div></div>
-            <button class="btn" style="margin-top:10px" ${sec.ev('click', 'Wiz.refresh', [])}>Проверить снова</button>` : ''}
           ${this.loadError ? `<div class="warnbox"><div><b>Не удалось загрузить сведения.</b><br>${esc(this.loadError)}</div></div>` : ''}
           <div class="box" style="margin-top:14px">
             <b>Используйте только тестовый диск и изолированную проверку.</b>
@@ -223,13 +210,9 @@
           </div>
           <div class="warnbox"><div><b>Всё содержимое ${esc(disk.dev)} будет удалено безвозвратно.</b><br>
           Проверьте модель и размер: ${esc(disk.model || 'модель не указана')}, ${esc(String(disk.size_bytes))} байт.</div></div>
-          ${!this.canInstall() ? `<div class="warnbox"><div><b>Нет admin-доступа — установка заблокирована до его создания.</b>
-            <div class="sub" style="margin-top:7px;line-height:1.9;color:#c9cede">
-            Ctrl+Alt+F2 → войти <b>root</b> (пароль пустой) → выполнить <span class="mono">/usr/local/sbin/sparkos-admin-bootstrap</span>
-            → переписать токен (показывается один раз) → вернуться сюда и нажать «Проверить снова».
-            Если терминал молчит или root не пускает — запасной путь (rescue-режим)
-            описан на первом шаге.
-            </div></div></div>
+          ${!this.canInstall() ? `<div class="warnbox"><div><b>Канал установки недоступен: не найден fixed-helper (spark → root).</b>
+            <div class="sub" style="margin-top:7px;line-height:1.8;color:#c9cede">
+            Проверьте <span class="mono">/etc/sudoers.d/sparkos-admin</span> и нажмите «Проверить снова».</div></div></div>
             <button class="btn" style="margin-top:10px" ${sec.ev('click', 'Wiz.refresh', [])}>Проверить снова</button>
             <div style="height:14px"></div>` : ''}
           <label for="ack" class="sub">Введите точно: <span class="mono">${ACK}</span></label>
@@ -239,7 +222,7 @@
           next.disabled = !this.canInstall() || !ack || ack.value !== ACK || this.starting;
         };
         if (ack) ack.addEventListener('input', update);
-        next.textContent = this.canInstall() ? 'Установить' : 'Нет admin-доступа';
+        next.textContent = this.canInstall() ? 'Установить' : 'Нет helper-канала';
         next.classList.add('danger');
         update();
       }
