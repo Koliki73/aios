@@ -252,13 +252,21 @@ systemctl set-default multi-user.target
 # Первая загрузка: стартовый экран = интерфейс, без логин-промпта
 sed -i 's|^#\?Autologin.*||' /etc/systemd/system/getty@tty1.service.d/override.conf 2>/dev/null || true
 
-# Гасим лишние tty (оставляем аварийный Ctrl+Alt+F2)
-systemctl mask getty@tty3.service getty@tty4.service getty@tty5.service getty@tty6.service || true
 # Спавн getty@tty2 по требованию (NAutoVTs) на реальном железе 20.12.2026 не
 # сработал: Ctrl+Alt+F2 давал чёрный экран с мигающим курсором и без login:.
-# Держим аварийный терминал запущенным с самого старта; tty3–tty6 остаются
-# замаскированными. Это не пароль и не автологин — обычный промпт входа.
-systemctl enable getty@tty2.service 2>/dev/null || true
+# systemctl enable в chroot молча не сработал (22.12.2026, тот же симптом) —
+# создаём симлинк ВРУЧНУЮ: это чистые файловые операции, без systemctl.
+# Результат печатаем в лог сборки, чтобы Actions показал: симлинк на месте.
+mkdir -p /etc/systemd/system/getty.target.wants
+ln -sfn /lib/systemd/system/getty@.service \
+  /etc/systemd/system/getty.target.wants/getty@tty2.service
+if [ -e /etc/systemd/system/getty.target.wants/getty@tty2.service ]; then
+  echo "SparkOS: getty@tty2 enabled -> $(readlink /etc/systemd/system/getty.target.wants/getty@tty2.service)"
+else
+  echo "SparkOS: КРИТИЧНО — не удалось включить getty@tty2 (аварийный терминал Ctrl+Alt+F2)" >&2
+fi
+# tty3–tty6 остаются замаскированными; никакого автологина и пароля не добавляем.
+systemctl mask getty@tty3.service getty@tty4.service getty@tty5.service getty@tty6.service || true
 
 # проверка live-зависимостей: мастер установки должен стартовать с флешки,
 # а сессия — найти, чем показать окно (Xorg либо Weston) и чем рисовать шрифты
