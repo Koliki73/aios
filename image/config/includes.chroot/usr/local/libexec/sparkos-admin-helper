@@ -2,8 +2,13 @@
 """Single fixed SparkOS root dispatcher; not a shell or general file copier.
 
 The web process sends one JSON request on stdin.  Both web process and this
-helper verify the same root-owned credential.  Every action and argument is
-validated again here; web-side confirmation is never treated as root auth.
+helper verify the same root-owned credential — except the two install-flow
+actions (installer.run, setup.reboot) which authenticate without the token
+since 22.12.2026 (owner decision, WP0 R111 amendment): their safety rests on
+the exact ACK, live lsblk identity, live/root disk bans and done-marker
+checks performed here, plus session/Host/Origin gates on the route and the
+model having no exec.  Every action and argument is validated again here;
+web-side confirmation is never treated as root auth.
 """
 from __future__ import annotations
 
@@ -412,7 +417,13 @@ def main() -> None:
     payload = request.get("payload")
     if action not in ACTIONS or not isinstance(payload, dict):
         fail("действие или payload не разрешены")
-    authenticate(request.get("admin_token"))
+    # 22.12.2026 (владелец; WP0 amendment к D-S8-R5/R111): установочный флоу
+    # работает без admin-токена — только installer.run и setup.reboot. Их
+    # защиту несут точная фраза, identity-сверка, live/root-запреты и
+    # done-marker (проверяются ниже); для ВСЕХ остальных действий токен
+    # обязателен, как и раньше.
+    if action not in {"installer.run", "setup.reboot"}:
+        authenticate(request.get("admin_token"))
     if os.geteuid() != 0:
         fail("helper должен запускаться от root")
     if action == "admin.rotate":
