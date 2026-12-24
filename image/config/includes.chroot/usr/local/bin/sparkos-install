@@ -216,6 +216,37 @@ else
   [ "$ans" = "СТЕРЕТЬ" ] || die "отменено"
 fi
 
+# ── ранние проверки ДО разметки (грабля 97) ─────────────────────────────────
+# Раньше обе проблемы всплывали ПОСЛЕ rsync (~5 минут): диск уже стёрт,
+# а на экране только «код 1». Теперь — секунды и понятная причина, и ни
+# одного разрушающего действия до проверок.
+preflight_secureboot() {
+  [ "$UEFI" = "1" ] && [ "$SECUREBOOT" = "1" ] || return 0
+  command -v ip >/dev/null 2>&1 || return 0
+  ! ip -4 route show default 2>/dev/null | grep -q '^default' || return 0
+  die "Secure Boot включён, а сети нет — подписанный shim не установить. Подключите интернет или отключите Secure Boot в прошивке; установка не начата"
+}
+preflight_disk_size() {
+  local src_kb disk_kb need_kb
+  # Считаем теми же исключениями, что и rsync ниже (грабля 97).
+  src_kb=$(du -sxk \
+    --exclude='/dev/*' --exclude='/proc/*' --exclude='/sys/*' --exclude='/run/*' \
+    --exclude='/tmp/*' --exclude='/cdrom/*' --exclude='/media/*' --exclude='/mnt/*' \
+    --exclude='/target/*' --exclude='/lost+found' \
+    --exclude='/home/spark/.config/sparkos-ui' --exclude='/home/spark/.cache' \
+    / 2>/dev/null | awk '{print $1}')
+  disk_kb=$(blockdev --getsize64 "$DISK" 2>/dev/null | awk '{printf "%d", $1/1024}')
+  [ -n "${src_kb:-}" ] && [ -n "${disk_kb:-}" ] || return 0
+  [ "${src_kb:-0}" -gt 0 ] 2>/dev/null || return 0
+  # +6,25% (журнал/ext4) и +1,5 ГБ (ESP 512 МБ, BIOS-boot, надбавка)
+  need_kb=$((src_kb + src_kb / 16 + 1572864))
+  if [ "$disk_kb" -lt "$need_kb" ]; then
+    die "диск слишком мал: системе нужно ~$(( (need_kb + 1023) / 1024 )) МБ, у диска $(( (disk_kb + 1023) / 1024 )) МБ — установка не начата"
+  fi
+}
+preflight_secureboot
+preflight_disk_size
+
 # ── 3. разметка ──────────────────────────────────────────────────────────────
 step "размечаю $DISK"
 command -v sgdisk >/dev/null || die "нет sgdisk (пакет gdisk)"
