@@ -248,7 +248,7 @@ def loop_backing_file(dev: str) -> str:
     return raw.strip().split(" (deleted)", 1)[0].strip()
 
 
-def backing_disks(raw: object, depth: int = 0) -> set[str]:
+def backing_disks(raw: object) -> set[str]:
     """Return every whole disk backing a disk/partition/mapper.
 
     23.12.2026 (грабля 95): установка падала на5% с «у источника нет
@@ -260,7 +260,15 @@ def backing_disks(raw: object, depth: int = 0) -> set[str]:
       · раздел, у которого lsblk -s не показал предка, получает его по PKNAME
         (зеркало скрипта); обходится ВСЁ лес, а не только rows[0];
       · прочее — fail-closed как раньше.
+
+    Публичная сигнатура ровно `backing_disks(raw: object) -> set[str]:` —
+    build.sh гоняет по ней grep -F (грабля 96), рекурсия идёт через
+    приватный `_backing_disks`.
     """
+    return _backing_disks(raw, 0)
+
+
+def _backing_disks(raw: object, depth: int) -> set[str]:
     if depth > 4:
         fail("слишком глубокая цепочка backing devices; установка запрещена")
     dev = canonical_block(raw)
@@ -280,7 +288,7 @@ def backing_disks(raw: object, depth: int = 0) -> set[str]:
         src = (mnt.get("stdout") or "").strip().splitlines()
         if not mnt.get("ok") or not src or not src[0].strip():
             fail("не удалось определить носитель файла loop-носителя; установка запрещена")
-        return backing_disks(src[0].strip().split("[", 1)[0].strip(), depth + 1)
+        return _backing_disks(src[0].strip().split("[", 1)[0].strip(), depth + 1)
     result = run_fixed(["/usr/bin/lsblk", "-s", "-J", "-b", "-o",
                         "PATH,NAME,TYPE", dev], 15)
     if not result.get("ok"):
