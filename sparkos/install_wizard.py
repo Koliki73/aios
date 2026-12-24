@@ -226,19 +226,35 @@ class InstallJob:
         try:
             with self.lock:
                 self.percent = 5
-                self.line = "Проверка диска root-helper…"
+                # Честные ожидания (грабля 97): вызов helper'а блокирует
+                # весь процесс установки — разметку, rsync, загрузчики.
+                # Раньше экран висел на «Проверка диска root-helper…» и
+                # выглядел зависшим на минуты.
+                self.line = ("Установка идёт: проверка диска, разметка, "
+                             "копирование системы, загрузчики — обычно "
+                             "5–20 минут. Экран обновится по завершении…")
             # без admin-сессии: решение владельца 22.12.2026 (WP0 R111 amendment)
             result = admin_gate.run_root("installer.run", {
                 "device": disk, "ack": "ERASE AND INSTALL SPARKOS",
                 "expected": expected,
             }, timeout=3600, require_session=False)
             if not result.get("ok"):
-                # Helper отклонил ДО запуска скрипта — причина в error
-                # («диск изменился», «нельзя стирать live-диск»…). Раньше она
-                # терялась: лог пуст → на экране «код 1, не сказав причины»
-                # (грабля 93).
+                # Две формы конверта (грабля 97):
+                #  (a) helper отклонил ДО запуска скрипта — причина в error
+                #      («диск изменился», «нельзя стирать live-диск»…);
+                #  (b) скрипт завершился с кодом≠0 — finish_run несёт
+                #      stdout/stderr без error. Раньше (b) выбрасывался
+                #      целиком, _explain не видел ни строки журнала, и на
+                #      экране оставалось лишь «код 1» — хотя скрипт писал
+                #      туда точную причину («копирование не удалось»,
+                #      «Secure Boot…», «диск слишком мал»).
                 reason = str(result.get("error") or "").strip()
+                output = "\n".join(str(result.get(key) or "")
+                                   for key in ("stdout", "stderr") if result.get(key))
+                lines = [line for line in output.splitlines() if line.strip()]
                 with self.lock:
+                    if lines:
+                        self.log.extend(lines[-400:])
                     self.error = reason or self._explain(int(result.get("returncode") or 1))
                     self.log.append(self.error)
                     self.running = False
