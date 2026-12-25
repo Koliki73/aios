@@ -256,8 +256,6 @@ sgdisk -n 1:0:+512M -t 1:ef00 -c 1:SPARKEFI "$DISK" >/dev/null || die "не уд
 sgdisk -n 2:0:+1M   -t 2:ef02 -c 2:SPARKBIOS "$DISK" >/dev/null || die "не удалось создать BIOS-раздел"
 sgdisk -n 3:0:0     -t 3:8300 -c 3:SparkOS "$DISK" >/dev/null || die "не удалось создать корневой раздел"
 
-sleep 1
-partprobe "$DISK" 2>/dev/null || partx -u "$DISK" 2>/dev/null || true
 # Имена разделов по соглашению ядра: имя диска кончается ЦИФРОЙ
 # (nvme0n1, mmcblk0) → разделы с префиксом p; иначе (sda) — без.
 # Раньше форма выбиралась по факту существования "${DISK}1": на системе с
@@ -268,7 +266,54 @@ case "$DISK" in
   *[0-9]) P1="${DISK}p1"; P2="${DISK}p2"; P3="${DISK}p3" ;;
   *)      P1="${DISK}1";  P2="${DISK}2";  P3="${DISK}3" ;;
 esac
-for p in "$P1" "$P2" "$P3"; do [ -b "$p" ] || die "нет раздела $p"; done
+
+# ── материализация узлов разделов (грабля 98) ───────────────────────────────
+# Раньше: partprobe/partx молча «|| true» и мгновенный [ -b ] — если parted
+# отсутствует в образе, ядро отказалось перечитывать таблицу, а udev не
+# успевал создать узлы: установка падала с «нет раздела /dev/sda1», хотя
+# sgdisk уже создал разделы. Теперь: цепочка reread → udevadm settle →
+# ожидание узлов до 10 с → mknod из sysfs, если ядро знает раздел, а узла
+# нет; иначе — снимок lsblk в журнале и понятный die.
+isblk() {
+  [ -b "$1" ]
+}
+sysfs_node() {
+  cat "/sys/class/block/$1/dev" 2>/dev/null || true
+}
+make_node() {
+  mknod "$1" b "$2" "$3" 2>/dev/null || true
+}
+wait_partition_nodes() {
+  local p_i=0 p majmin
+  while [ "$p_i" -lt 20 ]; do
+    isblk "$P1" && isblk "$P2" && isblk "$P3" && return 0
+    for p in "$P1" "$P2" "$P3"; do
+      isblk "$p" && continue
+      majmin=$(sysfs_node "${p##*/}")
+      [ -n "${majmin:-}" ] || continue
+      make_node "$p" "${majmin%%:*}" "${majmin##*:}"
+    done
+    sleep 0.5
+    p_i=$((p_i + 1))
+  done
+  return 1
+}
+
+sleep 1
+command -v partprobe >/dev/null 2>&1 \
+  || say "partprobe отсутствует — перечитаю таблицу partx/blockdev"
+partprobe "$DISK" 2>/dev/null \
+  || partx -u "$DISK" 2>/dev/null \
+  || partx -a "$DISK" 2>/dev/null \
+  || blockdev --rereadpt "$DISK" 2>/dev/null \
+  || say "ядро не перечитало таблицу — пробую udev и ожидание узлов"
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm settle --timeout=10 2>/dev/null || true
+fi
+if ! wait_partition_nodes; then
+  say "снимок lsblk: $(lsblk -rno NAME,TYPE,MAJ:MIN "$DISK" 2>/dev/null | tr '\n' ' ')"
+  die "нет раздела ${P1} ${P2} ${P3} — sgdisk создал таблицу, но узлы не появились за 10 секунд"
+fi
 
 step "форматирую"
 mkfs.vfat -F32 -n SPARKEFI "$P1" >/dev/null || die "FAT32 не создался"
