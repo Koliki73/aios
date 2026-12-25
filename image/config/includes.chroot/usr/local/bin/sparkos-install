@@ -67,6 +67,42 @@ say()  { _log_tee "[спарк-установка] $*"; }
 step() { echo; _log_tee "▸ $*"; }
 die()  { _log_tee "[спарк-установка] ОШИБКА: $*" >&2; exit 1; }
 
+# Вспомогательная функция: выполнить команду в chroot и СОХРАНИТЬ её вывод.
+#
+# ПОЧЕМУ НЕ `>/dev/null 2>&1`. Именно из-за этого 01.12.2026 установка
+# остановилась на «ни один загрузчик не установился», а в журнале не было
+# ни слова о причине: весь вывод grub-install был выброшен в /dev/null.
+# Теперь вывод идёт в журнал (и оттуда — в мастер, в поле «строка»),
+# а последние строки дополнительно на экран.
+#
+# Грабля 99: раньше функция была определена НИЖЕ первого вызова (первый
+# вызов — в секции initramfs, определение — в секции загрузчика): bash
+# идёт сверху вниз, первый вызов падал с «command not found» (rc 127),
+# и установка умирала с «initramfs пересобрать не удалось», хотя до самой
+# пересборки дело вообще не доходило. Определение — сразу после die(),
+# до любого вызова. Плюс: полный вывод команды пишется в $LOG, а не
+# только хвост из 6 строк на экран.
+xc() {   # xc <подпись> <команда...>
+  local tag="$1"; shift
+  local out
+  out=$("$@" 2>&1)
+  local rc=$?
+  printf '%s\n' "$out" >> "$LOG" 2>/dev/null || true
+  local c
+  for c in "${LOG_COPIES[@]+"${LOG_COPIES[@]}"}"; do
+    printf '%s\n' "$out" >> "$c" 2>/dev/null || true
+  done
+  if [ "$rc" -ne 0 ]; then
+    say "$tag: ОШИБКА (код $rc)"
+    printf '%s\n' "$out" | tail -6 | while IFS= read -r ln; do
+      [ -n "$ln" ] && say "   │ $ln"
+    done
+  else
+    say "$tag: готово"
+  fi
+  return $rc
+}
+
 # ── аргументы ────────────────────────────────────────────────────────────────
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -371,14 +407,19 @@ printf '127.0.0.1\tlocalhost\n127.0.1.1\tsparkos\n' > "$TARGET/etc/hosts"
 
 # live-boot/live-config в установленной системе не нужны
 if chroot "$TARGET" dpkg -l live-boot >/dev/null 2>&1; then
-  chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive \
-    apt-get -qq purge -y live-boot live-boot-initramfs-tools live-config live-config-systemd >/dev/null 2>&1 \
-    && say "следы live-режима удалены" || say "live-пакеты оставлены (не критично: без boot=live они не работают)"
+  # Не прячем ошибку apt-get в /dev/null: именно она объясняет, почему
+  # initramfs после purge остаётся старым или не пересобирается.
+  if xc "live-пакеты" chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive \
+       apt-get -qq purge -y live-boot live-boot-initramfs-tools live-config live-config-systemd; then
+    say "следы live-режима удалены"
+  else
+    say "live-пакеты оставлены (не критично: без boot=live они не работают); причина — в журнале"
+  fi
 fi
 
 # ── 5.5. /proc /sys /dev в целевой системе ──────────────────────────────────
 # КРИТИЧНО ДЛЯ ЗАГРУЗЧИКА. Любая chroot-операция с GRUB и initramfs требует
-# этих трёх монтирований. Без них:
+# этих монтирований (proc, sys, dev и runtime /run). Без них:
 #
 #   update-initramfs → не может определить модули, собирает мусор
 #   grub-install (UEFI) → grub-probe не находит устройство для /boot/efi:
@@ -390,7 +431,7 @@ fi
 # Именно это и случилось на живой установке 01.12.2026: упали ОБА загрузчика
 # (BIOS и UEFI), установка остановилась на ~70% («ни один загрузчик не был
 # установлен»). Общий знаменатель был не прошивка, а chroot без этих узлов.
-step "готовлю chroot (proc, sys, dev)"
+step "готовлю chroot (proc, sys, dev, run)"
 mount -t proc  proc  "$TARGET/proc"  || die "не удалось смонтировать /proc в $TARGET"
 mount -t sysfs sysfs "$TARGET/sys"   || die "не удалось смонтировать /sys в $TARGET"
 # /dev берём bind-монтированием «живого»: так в chroot видны и /dev/sda*, и
@@ -399,10 +440,10 @@ mount -t sysfs sysfs "$TARGET/sys"   || die "не удалось смонтир�
 mount --bind /dev "$TARGET/dev"      || die "не удалось смонтировать /dev в $TARGET"
 mount --bind /dev/pts "$TARGET/dev/pts" 2>/dev/null || true
 mount -t tmpfs tmpfs "$TARGET/dev/shm"  2>/dev/null || true
-
 # Гасим эти монтирования при любом выходе (в том числе при die): иначе
 # umount -R в конце не сработает, а /target останется «занятым».
 cleanup_chroot() {
+  umount -R "$TARGET/run"      2>/dev/null || true
   umount -R "$TARGET/dev/shm" 2>/dev/null || true
   umount -R "$TARGET/dev/pts" 2>/dev/null || true
   umount -R "$TARGET/dev"      2>/dev/null || true
@@ -411,7 +452,13 @@ cleanup_chroot() {
 }
 trap cleanup_chroot EXIT INT TERM
 
-for n in proc sys dev; do
+# dpkg и update-initramfs используют /run и /run/lock. В перенесённом root
+# они могут содержать live-состояние либо вообще быть пустыми; tmpfs даёт
+# chroot чистый runtime-каталог, как при обычной загрузке системы.
+mount -t tmpfs tmpfs "$TARGET/run" || die "не удалось смонтировать /run в $TARGET"
+mkdir -p "$TARGET/run/lock" || die "не удалось создать /run/lock в $TARGET"
+
+for n in proc sys dev run; do
   mountpoint -q "$TARGET/$n" || die "/$n не смонтировался в $TARGET — chroot не сможет работать"
 done
 
@@ -430,9 +477,15 @@ KVER=$(ls "$TARGET"/boot/vmlinuz-* 2>/dev/null | head -1 | sed 's|.*/vmlinuz-||'
 if xc "initramfs" chroot "$TARGET" update-initramfs -u -k all; then
   :
 elif [ -n "$KVER" ]; then
-  xc "initramfs ($KVER)" chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive \
-    dpkg-reconfigure "linux-image-$KVER" \
-    || die "initramfs пересобрать не удалось; установка не считается успешной"
+  if xc "initramfs ($KVER)" chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive \
+       dpkg-reconfigure "linux-image-$KVER"; then
+    :
+  elif xc "initramfs (mkinitramfs $KVER)" chroot "$TARGET" \
+       mkinitramfs -o "/boot/initrd.img-$KVER" "$KVER"; then
+    :
+  else
+    die "initramfs пересобрать не удалось; установка не считается успешной"
+  fi
 else
   die "версию ядра определить не удалось (нет /boot/vmlinuz-*)"
 fi
@@ -445,29 +498,6 @@ fi
 # хотя бы один реально поставлен. Раньше при UEFI=0 и провале BIOS-загрузчика
 # скрипт всё равно говорил «ГОТОВО», и человек перезагружался в пустоту.
 BOOTLOADERS=0
-
-# Вспомогательная функция: выполнить команду в chroot и СОХРАНИТЬ её вывод.
-#
-# ПОЧЕМУ НЕ `>/dev/null 2>&1`. Именно из-за этого 01.12.2026 установка
-# остановилась на «ни один загрузчик не установился», а в журнале не было
-# ни слова о причине: весь вывод grub-install был выброшен в /dev/null.
-# Теперь вывод идёт в журнал (и оттуда — в мастер, в поле «строка»),
-# а последние строки дополнительно на экран.
-xc() {   # xc <подпись> <команда...>
-  local tag="$1"; shift
-  local out
-  out=$("$@" 2>&1)
-  local rc=$?
-  if [ "$rc" -ne 0 ]; then
-    say "$tag: ОШИБКА (код $rc)"
-    printf '%s\n' "$out" | tail -6 | while IFS= read -r ln; do
-      [ -n "$ln" ] && say "   │ $ln"
-    done
-  else
-    say "$tag: готово"
-  fi
-  return $rc
-}
 
 if [ "$UEFI" = "1" ]; then
   if [ "$SECUREBOOT" = "1" ]; then
