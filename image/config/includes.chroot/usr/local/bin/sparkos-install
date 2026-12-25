@@ -596,7 +596,11 @@ step "завершаю"
 step "сбрасываю данные на диск (не вынимайте флешку!)"
 sync || die "sync failed; установка не подтверждена"
 # syncfs на каждый реальный носитель, не только на корень
-for d in / /boot/efi /target; do sync -f "$d" 2>/dev/null || die "sync -f $d failed"; done
+# ESP смонтирована внутри $TARGET, а не в хостовом /boot/efi. Хостовый
+# каталог в live-системе может отсутствовать — sync -f на нём и падал.
+for d in / "$TARGET" "$TARGET/boot/efi"; do
+  sync -f "$d" 2>/dev/null || die "sync -f $d failed"
+done
 sync || die "final sync failed"
 umount -R "$TARGET" 2>/dev/null || die "не удалось отмонтировать $TARGET; установка не подтверждена"
 # Ждём, пока ядро опустошит все очереди записи. Без этого «ГОТОВО»

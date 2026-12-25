@@ -468,6 +468,12 @@ def setup_reboot(payload: dict) -> None:
         fail("установка не подтверждена финальным done-marker; reboot запрещён")
     # Never use reboot -f as a fallback: it bypasses clean service shutdown.
     for target in ("/", "/boot/efi"):
+        # В live-системе /boot/efi может вообще отсутствовать: ESP установщика
+        # была смонтирована как /target/boot/efi и уже отмонтирована перед
+        # done-marker. Синхронизируем отдельный ESP только если он реально
+        # смонтирован; корневая файловая система покрывает остальные каталоги.
+        if target != "/" and not Path(target).is_mount():
+            continue
         result = run_fixed(["/usr/bin/sync", "-f", target], 120)
         if not result["ok"]:
             finish_run(result)
