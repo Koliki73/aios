@@ -87,6 +87,9 @@ xc() {   # xc <подпись> <команда...>
   local out
   out=$("$@" 2>&1)
   local rc=$?
+  # rsync --info=progress2 использует CR; превращаем его в обычные строки,
+  # иначе хвост ошибки склеивается с сырым прогрессом.
+  out=${out//$'\r'/$'\n'}
   printf '%s\n' "$out" >> "$LOG" 2>/dev/null || true
   local c
   for c in "${LOG_COPIES[@]+"${LOG_COPIES[@]}"}"; do
@@ -379,11 +382,25 @@ TARGET_SRC=$(canonical_block "$TARGET_SRC") || die "не удалось кано
 # ── 4. перенос системы ───────────────────────────────────────────────────────
 step "копирую систему (это 1–3 минуты)"
 command -v rsync >/dev/null || die "нет rsync"
-rsync -aHAXx --info=progress2 \
-  --exclude={/dev/*,/proc/*,/sys/*,/run/*,/tmp/*,/cdrom/*,/media/*,/mnt/*,/target/*,/lost+found} \
-  --exclude=/home/spark/.config/sparkos-ui \
-  --exclude=/home/spark/.cache \
-  / "$TARGET"/ || die "копирование не удалось"
+# Rsync в live-системе иногда возвращает 24: часть исходных файлов vanished
+# (живые каталоги меняются во время копирования). Один безопасный повтор
+# завершает копию; другие коды не маскируем и не игнорируем.
+copy_rc=0
+for attempt in 1 2; do
+  xc "копирование системы ($attempt/2)" rsync -aHAXx --info=progress2 \
+    --exclude={/dev/*,/proc/*,/sys/*,/run/*,/tmp/*,/cdrom/*,/media/*,/mnt/*,/target/*,/lost+found} \
+    --exclude=/home/spark/.config/sparkos-ui \
+    --exclude=/home/spark/.cache \
+    / "$TARGET"/
+  copy_rc=$?
+  if [ "$copy_rc" -ne 24 ]; then
+    break
+  fi
+  if [ "$attempt" -eq 1 ]; then
+    say "rsync: исходные файлы исчезли (код 24); повторяю копирование"
+  fi
+done
+[ "$copy_rc" -eq 0 ] || die "копирование не удалось (rsync код $copy_rc; см. журнал)"
 # проверяем, что копия действительно похожа на систему
 [ -x "$TARGET/bin/bash" ] && [ -d "$TARGET/etc" ] \
   || die "после копирования в $TARGET нет /bin/bash или /etc — копия негодная"
