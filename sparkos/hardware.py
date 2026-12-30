@@ -570,6 +570,36 @@ def mount_storage(device: str) -> Reply:
     return Reply(False, f"Не удалось подключить {dev}: " +
                  str(result.get("error") or out or "root helper отказал"))
 
+
+def mount_storage_desktop(device: str) -> Reply:
+    """Подключить съёмный раздел как обычный пользователь, без admin-токена.
+
+    Это отдельный путь для кнопки в окне моделей. ``udisksctl`` сам проверяет
+    права через polkit и выбирает безопасную точку монтирования. Root helper,
+    sudo, форматирование и разметка здесь не участвуют. Агентский путь
+    ``mount_storage`` и его admin-аутентификация остаются без изменений.
+    """
+    dev = (device or "").strip()
+    if not re.fullmatch(r"/dev/(sd[a-z][0-9]+|mmcblk[0-9]+p[0-9]+|nvme[0-9]+n[0-9]+p[0-9]+)", dev):
+        return Reply(False, "Разрешено подключать только обычный раздел накопителя, например /dev/sdb1.")
+    known = next((row for row in storage_inventory() if row.get("path") == dev), None)
+    if known is None:
+        return Reply(False, f"Раздел {dev} сейчас не обнаружен lsblk; ничего не подключаю.")
+    if known.get("mountpoints"):
+        return Reply(True, f"Уже подключён: {', '.join(known['mountpoints'])}",
+                     {"mountpoints": known["mountpoints"]})
+    if known.get("type") and known.get("type") != "part":
+        return Reply(False, f"{dev} не является разделом данных (тип: {known.get('type')}). Выберите раздел, например /dev/sdb1.")
+    if not known.get("removable") and str(known.get("transport") or "").lower() != "usb":
+        return Reply(False, "Разрешено подключать только съёмный или USB-раздел; форматирование и разметка запрещены.")
+    if not _have("udisksctl"):
+        return Reply(False, "Для подключения флешки не найден udisks2; безопасное пользовательское монтирование недоступно.")
+    ok, out = _run(["udisksctl", "mount", "-b", dev, "--no-user-interaction"], timeout=60)
+    if ok:
+        return Reply(True, out or f"Раздел подключён: {dev}")
+    return Reply(False, f"Не удалось подключить {dev}: {out or 'udisksctl отказал'}")
+
+
 def storage_devices() -> Reply:
     """Человеческий ответ о флешках с точками монтирования."""
     rows = storage_inventory()

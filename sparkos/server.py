@@ -1456,11 +1456,15 @@ def scan_model_storage():
 @app.post("/api/models/storage/mount")
 async def mount_model_storage(req: Request):
     body = await req.json()
-    _admin_gate(req, "storage.mount", body)
+    # Local desktop UI path: the ordinary session, Origin and explicit human
+    # confirmation remain required, while udisks/polkit authorizes the mount
+    # as spark. Do not call _admin_gate or the root helper for this non-
+    # destructive removable-partition operation. The agent tool's privileged
+    # path in hardware.mount_storage is intentionally unchanged.
     if body.get("confirm") is not True:
         return JSONResponse({"ok": False, "error": "Подключение накопителя требует явного подтверждения человека."}, status_code=400)
     device = str(body.get("device") or "")
-    result = hardware.mount_storage(device)
+    result = hardware.mount_storage_desktop(device)
     tools._audit_event("mount_human_confirmed", "mount_storage", {"device": device},
                        tools.ToolResult(result.ok, result.text, result.meta))
     return {"ok": result.ok, "text": result.text,
