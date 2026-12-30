@@ -1421,7 +1421,9 @@ def list_models():
 
 @app.post("/api/models/{model_id}/download")
 def download_model(model_id: str, req: Request):
-    _admin_gate(req, "model.download", {"model_id": model_id})
+    # User-level model library operation: models.start_download() enforces the
+    # pinned registry URL, size and SHA-256, and writes only as the spark user.
+    # Keep the ordinary session/Origin middleware; do not require admin here.
     try:
         return models.start_download(model_id)
     except ValueError as e:
@@ -1442,7 +1444,13 @@ def dl_cancel(dl_id: str):
 def scan_model_storage():
     """Показать GGUF на уже смонтированных съёмных накопителях."""
     try:
-        devices = hardware.storage_inventory()
+        # The model picker needs mountable partitions, not whole-disk rows.
+        # inventory() already limits devices to explicit RM/USB metadata.
+        devices = [
+            row for row in hardware.storage_inventory()
+            if row.get("type") == "part" and row.get("path")
+            and (row.get("removable") or str(row.get("transport") or "").lower() == "usb")
+        ]
         files = models.external_model_files()
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "devices": [], "files": [], "error": str(exc)}
@@ -1680,7 +1688,9 @@ async def registrations_cancel(req: Request):
 
 @app.post("/api/models/{model_id}/activate")
 def activate_model(model_id: str, req: Request):
-    _admin_gate(req, "model.activate", {"model_id": model_id})
+    # The UI calls activate immediately after download. Keep the existing
+    # path, GGUF and shard validation, but do not require an admin token for
+    # this user-level model selection operation.
     # Activation is a trust boundary, not just a config write.  Malformed
     # path/parser input must produce a controlled 4xx and must not unload a
     # working model or partially change the active configuration.

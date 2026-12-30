@@ -450,11 +450,12 @@ def power_action(action: str) -> Reply:
 
 # ── устройства и диски ──────────────────────────────────────────────────────
 def storage_inventory() -> list[dict]:
-    """Вернуть съёмные накопители и их точки монтирования.
+    """Вернуть только явно съёмные или USB-устройства и их разделы.
 
-    ``lsusb`` показывает сам USB-контроллер, но не говорит, где открывать
-    флешку как файлы. Для этого нужен ``lsblk``: именно его mountpoint(s)
-    видит проводник и именно туда должен смотреть импортёр моделей.
+    ``lsblk`` даёт RM/TRAN для диска и его детей. Mountpoint под ``/media``
+    сам по себе не доказывает, что устройство съёмное: там могут быть и внутренние
+    диски. Поэтому расположение mountpoint в фильтр не входит. RM и TRAN наследуются
+    от родительского диска, иначе USB-раздел с ``rm=0`` может исчезнуть.
     Никаких попыток монтировать устройство здесь нет — только чтение.
     """
     rows: list[dict] = []
@@ -479,22 +480,27 @@ def storage_inventory() -> list[dict]:
                     vals = []
                 return [str(x).strip() for x in vals if x and str(x).strip()]
 
-            def visit(item: dict, parent_transport: str = "") -> None:
-                transport = str(item.get("tran") or parent_transport or "").lower()
-                rm = str(item.get("rm") or "0") in {"1", "true", "yes"}
+            def flag(value: object) -> bool:
+                if value is True or value == 1:
+                    return True
+                return str(value or "").strip().lower() in {"1", "true", "yes", "y"}
+
+            def visit(item: dict, parent_transport: str = "", parent_rm: bool = False) -> None:
+                transport = str(item.get("tran") or parent_transport or "").strip().lower()
+                rm = flag(item.get("rm")) or parent_rm
                 points = mounts(item)
-                # USB-раздел может не наследовать TRAN от диска в старых
-                # util-linux — RM/TRAN всё равно оставляем в ответе.
-                if rm or transport == "usb" or points and any(
-                        x.startswith(("/media/", "/run/media/", "/mnt/"))
-                        for x in points):
+                typ = str(item.get("type") or "")
+                eligible = rm or transport == "usb"
+                # A mountpoint is not proof of removability. Only explicit
+                # RM/USB metadata may admit a device into this inventory.
+                if eligible and typ not in {"loop", "rom", "zram"} and item.get("path"):
                     rows.append({
                         "name": str(item.get("name") or ""),
                         "path": str(item.get("path") or ""),
-                        "type": str(item.get("type") or ""),
+                        "type": typ,
                         "transport": transport,
-                        "removable": rm or transport == "usb",
-                        "mountable": str(item.get("type") or "") == "part",
+                        "removable": eligible,
+                        "mountable": typ == "part",
                         "size": str(item.get("size") or ""),
                         "fstype": str(item.get("fstype") or ""),
                         "label": str(item.get("label") or ""),
@@ -502,35 +508,15 @@ def storage_inventory() -> list[dict]:
                     })
                 for child in item.get("children") or []:
                     if isinstance(child, dict):
-                        visit(child, transport)
+                        visit(child, transport, rm)
 
             for item in raw.get("blockdevices") or []:
                 if isinstance(item, dict):
                     visit(item)
 
-    # fallback для минимальных образов без lsblk -J: не объявляем флешку
-    # «отсутствующей», если она уже смонтирована стандартным desktop-путём.
-    if not rows:
-        seen: set[str] = set()
-        for base in (Path("/media"), Path("/run/media"), Path("/mnt")):
-            if not base.is_dir():
-                continue
-            try:
-                candidates = [x for x in base.iterdir() if x.is_dir()]
-            except OSError:
-                continue
-            for mount in candidates:
-                try:
-                    key = str(mount.resolve())
-                except OSError:
-                    continue
-                if key in seen:
-                    continue
-                seen.add(key)
-                rows.append({"name": mount.name, "path": "", "type": "part", "transport": "",
-                             "removable": True, "mountable": False, "size": "", "fstype": "",
-                             "label": mount.name, "mountpoints": [key]})
-    # lsblk может отдать один диск и несколько одинаковых mountpoint-строк.
+    # Do not fallback to arbitrary /media, /run/media or /mnt directories:
+    # those locations can belong to internal disks and are not a device ID.
+    # lsblk may return one disk and several identical mountpoint strings.
     unique: list[dict] = []
     seen_keys: set[tuple[str, tuple[str, ...]]] = set()
     for row in rows:
