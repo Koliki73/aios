@@ -450,6 +450,24 @@ textarea.sp{width:100%;background:var(--panel);border:1px solid var(--line);bord
 .toast.err{border-color:rgba(255,107,107,.5);color:#ffb3b3}
 .toast.ok{border-color:rgba(61,220,151,.45);color:#a9f4d4}
 
+/* Внутренний браузер: вкладки остаются в DOM при переключении на чат. */
+#view-browser{display:flex;flex-direction:column;overflow:hidden}
+.browser-shell{display:flex;flex-direction:column;flex:1;min-height:0;gap:9px;padding:12px 16px 16px}
+.browser-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.browser-toolbar input{flex:1;min-width:180px;background:var(--panel2);border:1px solid var(--line2);border-radius:9px;padding:9px 11px;color:var(--txt);outline:none;font-size:13px}
+.browser-toolbar input:focus{border-color:var(--acc)}
+.browser-tabs{display:flex;align-items:stretch;gap:5px;overflow-x:auto;padding:2px 0 5px;flex:none}
+.browser-tab{display:flex;align-items:center;flex:none;max-width:260px;border:1px solid var(--line);border-radius:8px;background:var(--panel);overflow:hidden}
+.browser-tab.active{border-color:rgba(124,92,255,.65);background:var(--acc-soft)}
+.browser-tab-select{min-width:0;padding:7px 9px;color:var(--mut);font-size:12px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.browser-tab.active .browser-tab-select{color:var(--txt)}
+.browser-tab-close{flex:none;padding:5px 8px;color:var(--dim);font-size:16px;line-height:1}
+.browser-tab-close:hover{color:var(--bad);background:rgba(255,107,107,.1)}
+.browser-frames{position:relative;flex:1;min-height:0;overflow:hidden;border:1px solid var(--line2);border-radius:11px;background:#080a10}
+.browser-frame{display:block;width:100%;height:100%;border:0;background:#fff}
+.browser-placeholder{display:grid;place-items:center;padding:24px;color:var(--dim);text-align:center;line-height:1.6;background:var(--panel)}
+.browser-note{flex:none;color:var(--dim);font-size:11.5px;line-height:1.45;margin:0}
+.browser-note b{color:var(--mut);font-weight:600}
 .hidden{display:none!important}
 .closeX{display:none;margin-left:auto}
 @media (max-width:900px){
@@ -520,6 +538,9 @@ textarea.sp{width:100%;background:var(--panel);border:1px solid var(--line);bord
         <button id="nav-sites" data-onclick="App.view" data-args="[&quot;sites&quot;]">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
           Сайты</button>
+        <button id="nav-browser" data-onclick="App.view" data-args="[&quot;browser&quot;]">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/><path d="M5 7h14"/></svg>
+          Браузер</button>
         <button id="nav-memory" data-onclick="App.view" data-args="[&quot;memory&quot;]">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a5 5 0 0 0-5 5v1a4 4 0 0 0 0 8v1a5 5 0 0 0 10 0v-1a4 4 0 0 0 0-8V7a5 5 0 0 0-5-5z"/><path d="M12 6v12"/></svg>
           Память</button>
@@ -641,7 +662,7 @@ textarea.sp{width:100%;background:var(--panel);border:1px solid var(--line);bord
           </div>
           <div class="setting stack">
             <div class="lab"><b>Модель на флешке или внешнем диске</b>
-              <span>Сначала подключите накопитель. SparkOS ищет .gguf только на безопасных точках /media, /run/media и /mnt. Если раздел виден, но не подключён, кнопка «Подключить» попросит явное подтверждение; форматирования и разметки нет.</span></div>
+              <span>SparkOS ищет .gguf только на подключённых съёмных накопителях. Кнопка <b>«Установить на диск»</b> копирует модель и все её шард-файлы в библиотеку <code>~/.sparkos/models</code>; после этого флешка не нужна для работы. Admin-токен для копирования не нужен. Форматирования, стирания и запуска с флешки нет.</span></div>
             <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px">
               <button class="btn" data-onclick="App.scanModelStorage" data-args="[]">Найти на подключённых накопителях</button>
               <span id="modelStorageHint" class="sub" style="margin:0"></span>
@@ -772,7 +793,25 @@ textarea.sp{width:100%;background:var(--panel);border:1px solid var(--line);bord
       </div>
     </div>
 
-    <!-- ── вид: НАСТРОЙКИ ── -->
+    <!-- ── вид: БРАУЗЕР ── -->
+    <div class="panelview hidden" id="view-browser">
+      <div class="browser-shell">
+        <div class="browser-toolbar">
+          <button class="btn sm" id="browserNewTab" title="Новая вкладка" aria-label="Новая вкладка">＋</button>
+          <input id="browserAddress" type="text" inputmode="url" autocomplete="off" spellcheck="false"
+                 placeholder="Введите адрес, например https://example.com" aria-label="Адрес страницы">
+          <button class="btn primary sm" id="browserGo">Открыть</button>
+          <button class="btn sm" id="browserReload">Обновить</button>
+          <button class="btn sm" id="browserExternal">В новой вкладке</button>
+        </div>
+        <div class="browser-tabs" id="browserTabs" aria-label="Открытые вкладки"></div>
+        <div class="browser-frames" id="browserFrames"></div>
+        <p class="browser-note" id="browserNote"><b>Чат не закрывается.</b> Вкладки остаются открытыми при переключении на чат.
+          Некоторые сайты запрещают показ внутри других страниц; тогда используйте «В новой вкладке».</p>
+      </div>
+    </div>
+
+    <!-- ── вид: ЗАДАЧИ ── -->
     <div class="panelview hidden" id="view-tasks">
       <div class="panel-wrap">
         <h2>Задачи по расписанию</h2>

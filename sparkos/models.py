@@ -798,7 +798,8 @@ def external_model_files(max_files: int = 40) -> list[dict]:
                                   "validation": profile.get("reason") or profile.get("load_note") or "профиль проверен",
                                   "shards": profile.get("shards", 1),
                                   "shards_total": profile.get("shards_total", 1),
-                                  "shards_complete": profile.get("shards_complete", True)})
+                                  "shards_complete": profile.get("shards_complete", True),
+                                  "first_shard": is_first_shard(path)})
                     if len(found) >= max(1, min(int(max_files), 200)):
                         return found
         except OSError:
@@ -904,12 +905,16 @@ def _copy_model_verified(source: Path, destination: Path) -> tuple[str, Path]:
             os.close(source_fd)
 
 
-def register_local_file(path: str) -> dict:
-    """Import only an approved, explicitly confirmed local GGUF file."""
+def _register_local_file(path: str, roots: list[Path]) -> dict:
+    """Copy an approved GGUF set into the user's model library.
+
+    ``roots`` is supplied by the public entry point so a removable-storage
+    install can be restricted to currently mounted USB/RM partitions without
+    weakening the older, admin-gated manual import route.
+    """
     if not isinstance(path, str) or not path.strip():
         raise ValueError("Нужен путь к существующему .gguf файлу")
     source = Path(path.strip()).expanduser()
-    roots = _import_roots()
     source = _approved_import_file(source, roots)
     if not is_first_shard(source):
         raise ValueError("Указан не первый шард модели. Выберите файл ...-00001-of-xxxxx.gguf")
@@ -968,3 +973,50 @@ def register_local_file(path: str) -> dict:
         result["shards"] = [one.name for one in destinations]
         result["note"] += f" Файлов модели: {len(sources)}."
     return result
+
+
+def register_local_file(path: str) -> dict:
+    """Admin-gated manual import entry point (kept for compatibility)."""
+    return _register_local_file(path, _import_roots())
+
+
+def _removable_roots() -> list[Path]:
+    """Return only mountpoints belonging to explicitly removable/USB devices.
+
+    This is deliberately separate from ``_import_roots()``: the ordinary
+    manual import may also read Documents, while the flash-button install may
+    read only a currently mounted removable partition.  No mount, format or
+    other device operation is performed here.
+    """
+    from . import hardware
+
+    try:
+        devices = hardware.storage_inventory()
+    except Exception:
+        return []
+    roots: list[Path] = []
+    for device in devices:
+        if not (device.get("removable")
+                or str(device.get("transport") or "").lower() == "usb"):
+            continue
+        for value in device.get("mountpoints") or []:
+            text = str(value)
+            if not text.startswith(("/media/", "/run/media/", "/mnt/")):
+                continue
+            try:
+                mount = Path(text).expanduser().resolve(strict=True)
+                if mount.is_dir() and mount not in roots:
+                    roots.append(mount)
+            except OSError:
+                continue
+    return roots
+
+
+def register_removable_file(path: str) -> dict:
+    """Copy a GGUF from a mounted flash disk into ``~/.sparkos/models``.
+
+    The HTTP route additionally requires an explicit human confirmation.  The
+    copy, shard validation and no-clobber behaviour are shared with the older
+    import implementation; the source is restricted to removable mounts.
+    """
+    return _register_local_file(path, _removable_roots())

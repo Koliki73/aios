@@ -1479,6 +1479,38 @@ async def mount_model_storage(req: Request):
             "meta": {**(result.meta or {}), "human_confirmed": True}}
 
 
+@app.post("/api/models/storage/install")
+async def install_model_storage(req: Request):
+    """Copy a confirmed GGUF from a mounted flash disk to the local library.
+
+    This is intentionally a separate, narrow user-level operation.  The old
+    ``/api/models/import`` route remains admin-gated for manual paths, and no
+    root helper, mount, format or erase operation is involved here.
+    """
+    try:
+        body = await req.json()
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "нужен JSON-объект"}, status_code=400)
+    if not isinstance(body, dict) or set(body) != {"path", "confirm"}:
+        return JSONResponse({"ok": False, "error": "нужны только path и confirm"}, status_code=400)
+    if body.get("confirm") is not True:
+        return JSONResponse({
+            "ok": False,
+            "error": "Установка модели требует явного подтверждения человека.",
+        }, status_code=400)
+    try:
+        result = models.register_removable_file(body.get("path"))
+    except (ValueError, OSError) as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    tools._audit_event(
+        "model_install_removable_confirmed", "model.install_removable",
+        {"model": result.get("id", "")},
+        tools.ToolResult(True, str(result.get("note") or "Модель скопирована"),
+                         {"model": result.get("id", ""), "human_confirmed": True}),
+    )
+    return result
+
+
 # ── локальные файлы и видео ─────────────────────────────────────────────────
 @app.get("/api/media/storage")
 def media_storage():

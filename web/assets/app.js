@@ -34,6 +34,10 @@ const App = {
     registrations: [],
     jobs: [],
     imageJobs: new Set(),
+    browserTabs: [],
+    browserActiveId: null,
+    browserInitialized: false,
+    browserSequence: 0,
   },
 
   /* ── утилиты ─────────────────────────────────────────────── */
@@ -81,6 +85,7 @@ const App = {
   async init() {
     this.bindKeys();
     this.bindDnd();
+    this.initBrowser();
     await this.refreshStatus();
     await this.loadChats();
     await this.loadModels();
@@ -1324,8 +1329,9 @@ const App = {
     $('#composerZone').style.display = isChat ? '' : 'none';
     $('#stopWrap').style.display = isChat ? '' : 'none';
     if (!isChat) $('#view-' + name).classList.remove('hidden');
-    ['chat', 'net', 'models', 'media', 'sites', 'memory', 'tasks', 'settings'].forEach(n =>
+    ['chat', 'net', 'models', 'media', 'sites', 'browser', 'memory', 'tasks', 'settings'].forEach(n =>
       $('#nav-' + n).classList.toggle('on', n === name));
+    if (name === 'browser') this.initBrowser();
     if (name === 'net') this.loadNet();
     if (name === 'models') { this.loadModels(); this.loadImageGenStatus(); }
     if (name === 'media') { this.loadMedia(); this.loadMusic(); }
@@ -1333,6 +1339,191 @@ const App = {
     if (name === 'memory') this.loadMemory();
     if (name === 'tasks') this.loadTasks();
     if (name === 'settings') this.loadSettingsPanel();
+  },
+
+  /* ── внутренний браузер ─────────────────────────────────────
+     Вкладки хранятся в state и в DOM. view('chat') только скрывает
+     #view-browser, поэтому iframe и его история не уничтожаются.
+     Внешний контент изолирован sandbox без allow-same-origin;
+     для сайтов, запрещающих embedding, есть кнопка внешней вкладки.
+     ──────────────────────────────────────────────────────────── */
+  initBrowser() {
+    if (this.state.browserInitialized) return;
+    this.state.browserInitialized = true;
+    const address = $('#browserAddress');
+    if (!address) return;
+    address.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); this.browserNavigate(); }
+    });
+    $('#browserGo')?.addEventListener('click', () => this.browserNavigate());
+    $('#browserNewTab')?.addEventListener('click', () => this.browserNewTab());
+    $('#browserReload')?.addEventListener('click', () => this.browserReload());
+    $('#browserExternal')?.addEventListener('click', () => this.browserExternal());
+    if (!this.state.browserTabs.length) this.browserNewTab();
+  },
+
+  browserNewTab() {
+    if (!this.state.browserInitialized) this.initBrowser();
+    const tab = {id: ++this.state.browserSequence, url: '', title: 'Новая вкладка',
+      frame: null, placeholder: null};
+    this.state.browserTabs.push(tab);
+    const host = $('#browserFrames');
+    if (host) {
+      const placeholder = document.createElement('div');
+      placeholder.className = 'browser-frame browser-placeholder hidden';
+      placeholder.textContent = 'Введите интернет-адрес выше и нажмите «Открыть».';
+      host.appendChild(placeholder);
+      tab.placeholder = placeholder;
+    }
+    this.renderBrowserTabs();
+    this.browserSelectTab(tab.id);
+    setTimeout(() => {
+      if (this.state.browserActiveId === tab.id) $('#browserAddress')?.focus();
+    }, 0);
+    return tab.id;
+  },
+
+  renderBrowserTabs() {
+    const bar = $('#browserTabs');
+    if (!bar) return;
+    bar.replaceChildren();
+    for (const tab of this.state.browserTabs) {
+      const item = document.createElement('div');
+      item.className = 'browser-tab' + (tab.id === this.state.browserActiveId ? ' active' : '');
+      const select = document.createElement('button');
+      select.type = 'button';
+      select.className = 'browser-tab-select';
+      select.textContent = tab.title || tab.url || 'Новая вкладка';
+      select.title = tab.url || 'Новая вкладка';
+      select.addEventListener('click', () => this.browserSelectTab(tab.id));
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'browser-tab-close';
+      close.textContent = '×';
+      close.title = 'Закрыть эту вкладку';
+      close.setAttribute('aria-label', 'Закрыть вкладку ' + select.textContent);
+      close.addEventListener('click', (event) => {
+        event.stopPropagation();
+        this.browserCloseTab(tab.id);
+      });
+      item.append(select, close);
+      bar.appendChild(item);
+    }
+  },
+
+  browserSelectTab(id) {
+    const tab = this.state.browserTabs.find(item => item.id === id);
+    if (!tab) return;
+    this.state.browserActiveId = id;
+    for (const item of this.state.browserTabs) {
+      const visible = item.id === id;
+      item.frame?.classList.toggle('hidden', !visible);
+      item.placeholder?.classList.toggle('hidden', !visible);
+    }
+    const address = $('#browserAddress');
+    if (address) address.value = tab.url || '';
+    this.renderBrowserTabs();
+  },
+
+  browserCloseTab(id) {
+    const index = this.state.browserTabs.findIndex(item => item.id === id);
+    if (index < 0) return;
+    const wasActive = this.state.browserActiveId === id;
+    const [tab] = this.state.browserTabs.splice(index, 1);
+    tab.frame?.remove();
+    tab.placeholder?.remove();
+    if (!this.state.browserTabs.length) {
+      this.state.browserActiveId = null;
+      this.browserNewTab();
+      return;
+    }
+    if (wasActive) {
+      const next = this.state.browserTabs[Math.min(index, this.state.browserTabs.length - 1)];
+      this.browserSelectTab(next.id);
+    } else this.renderBrowserTabs();
+  },
+
+  browserNormalizeUrl(value) {
+    let raw = String(value || '').trim();
+    if (!raw) return '';
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) raw = 'https://' + raw;
+    let parsed;
+    try { parsed = new URL(raw); } catch (_) { return ''; }
+    if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password) return '';
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    // Never embed SparkOS itself or a loopback service in an untrusted frame.
+    if (host === 'localhost' || host === '::1' || host === '0.0.0.0'
+        || host.startsWith('127.') || parsed.host === location.host) return '';
+    return parsed.href;
+  },
+
+  browserTitle(url) {
+    try {
+      const parsed = new URL(url);
+      const tail = parsed.pathname === '/' ? '' : parsed.pathname;
+      return (parsed.hostname + tail).slice(0, 90) || url.slice(0, 90);
+    } catch (_) { return url.slice(0, 90); }
+  },
+
+  browserEnsureFrame(tab) {
+    if (tab.frame) return tab.frame;
+    tab.placeholder?.remove();
+    tab.placeholder = null;
+    const frame = document.createElement('iframe');
+    frame.className = 'browser-frame hidden';
+    // No allow-same-origin and no top-navigation: a remote page cannot read
+    // the SparkOS session or navigate the chat window away from the user.
+    frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups allow-downloads');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.title = tab.title || 'Веб-страница';
+    $('#browserFrames')?.appendChild(frame);
+    tab.frame = frame;
+    return frame;
+  },
+
+  browserNavigate(value) {
+    const raw = value === undefined ? ($('#browserAddress')?.value || '') : value;
+    const url = this.browserNormalizeUrl(raw);
+    if (!url) {
+      this.toast('Введите корректный HTTP(S) адрес без локального SparkOS-адреса', 'err');
+      return;
+    }
+    let tab = this.state.browserTabs.find(item => item.id === this.state.browserActiveId);
+    if (!tab) {
+      const id = this.browserNewTab();
+      tab = this.state.browserTabs.find(item => item.id === id);
+    }
+    if (!tab) return;
+    tab.url = url;
+    tab.title = this.browserTitle(url);
+    const frame = this.browserEnsureFrame(tab);
+    frame.title = tab.title;
+    frame.src = url;
+    const address = $('#browserAddress');
+    if (address) address.value = url;
+    this.browserSelectTab(tab.id);
+  },
+
+  browserReload() {
+    const tab = this.state.browserTabs.find(item => item.id === this.state.browserActiveId);
+    if (tab?.url && tab.frame) tab.frame.src = tab.url;
+    else this.toast('Сначала откройте страницу', 'err');
+  },
+
+  browserExternal() {
+    const tab = this.state.browserTabs.find(item => item.id === this.state.browserActiveId);
+    if (!tab?.url) { this.toast('Сначала введите адрес страницы', 'err'); return; }
+    // A real user gesture opens a normal browser tab/window. The SparkOS
+    // document and all of its internal tabs remain alive underneath it.
+    const link = document.createElement('a');
+    link.href = tab.url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    this.toast('Страница открыта во внешней вкладке; SparkOS осталась открытой', 'ok');
   },
 
   /* ── сеть ─────────────────────────────────────────────────
@@ -2510,6 +2701,20 @@ const App = {
     } catch (e) { this.toast('Не удалось добавить модель: ' + e.message, 'err'); }
   },
 
+  async installModelPath(path) {
+    if (!path) return;
+    if (!confirm(`Скопировать модель на этот компьютер?\n\n${path}\n\nФайл останется на флешке, а SparkOS создаст копию в ~/.sparkos/models. Форматирование и запуск с флешки не выполняются.`)) return;
+    try {
+      const r = await this.api('/api/models/storage/install', {
+        method: 'POST', body: JSON.stringify({path, confirm: true}),
+      });
+      if (!r.ok) throw new Error(r.error || 'копирование не завершено');
+      this.toast('Модель скопирована в библиотеку на этом компьютере; admin не нужен', 'ok');
+      await this.loadModels();
+      await this.scanModelStorage();
+    } catch (e) { this.toast('Не удалось установить модель: ' + e.message, 'err'); }
+  },
+
   async mountModelStorage(device) {
     if (!device || !confirm(`Подключить раздел ${device}? SparkOS не форматирует и не изменяет данные.`)) return;
     try {
@@ -2544,9 +2749,12 @@ const App = {
       }
       hint.textContent = `Найдено файлов: ${d.files.length}`;
       box.innerHTML = SparkSec.sanitize(d.files.map(f => {
-        const canImport = f.valid && f.shards_complete !== false;
+        const canImport = f.valid && f.shards_complete !== false && f.first_shard !== false;
         const state = f.ready ? 'готова после проверки' : (f.validation || 'запуск не подтверждён');
-        return `<div class="storage-file"><div><b>${this.esc(f.name)}</b><span>${this.fmtSize(f.size)} · ${this.esc(f.mount)} · ${this.esc(state)}</span></div>${canImport ? `<button class="btn primary sm" data-path="${this.esc(f.path)}" ${SparkSec.ev("click","App.importModelPath",[{$sparkos:'dataset',key:'path'}])}>Добавить</button>` : '<button class="btn sm" disabled>Несовместима</button>'}</div>`;
+        const action = canImport
+          ? `<button class="btn primary sm" data-path="${this.esc(f.path)}" ${SparkSec.ev("click","App.installModelPath",[{$sparkos:'dataset',key:'path'}])}>Установить на диск</button>`
+          : `<button class="btn sm" disabled>${f.first_shard === false ? 'Выберите первый шард' : 'Несовместима'}</button>`;
+        return `<div class="storage-file"><div><b>${this.esc(f.name)}</b><span>${this.fmtSize(f.size)} · ${this.esc(f.mount)} · ${this.esc(state)}</span></div>${action}</div>`;
       }).join(''));
     } catch (e) {
       hint.textContent = '';

@@ -420,6 +420,10 @@ SECURITY_HEADERS = {
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data: blob:; media-src 'self' blob:; "
         "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; object-src 'none'; base-uri 'none'; "
+        # The optional in-app browser uses sandboxed iframes.  The frame itself
+        # has no allow-same-origin/top-navigation; remote X-Frame-Options and
+        # the external-tab fallback still apply.
+        "frame-src 'self' https: http:; "
         "frame-ancestors 'none'; form-action 'self'"
     ),
     "x-content-type-options": "nosniff",
